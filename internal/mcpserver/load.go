@@ -56,7 +56,7 @@ type TargetInput struct {
 // directory; rate and duration then say the session rate and the test length,
 // since a journey has no requests of its own.
 type JourneyInput struct {
-	File     string `json:"file" jsonschema:"a scenario file by name in the server's scenario directory"`
+	File     string  `json:"file" jsonschema:"a scenario file by name in the server's scenario directory"`
 	Rate     float64 `json:"rate,omitempty" jsonschema:"sessions per second; multiplied by the scenario's steps against the rate limit"`
 	Duration string  `json:"duration,omitempty" jsonschema:"how long to send, such as 10s"`
 }
@@ -64,11 +64,11 @@ type JourneyInput struct {
 // LoadTestInput is what the load_test tool takes.
 type LoadTestInput struct {
 	TargetInput
-	Rate     float64      `json:"rate,omitempty" jsonschema:"requests per second, held for duration; give this and duration, or stages"`
-	Duration string       `json:"duration,omitempty" jsonschema:"how long to send at rate, such as 10s"`
-	Stages   []StageInput `json:"stages,omitempty" jsonschema:"a load profile of steps and ramps, instead of rate and duration"`
-	Poisson  bool         `json:"poisson,omitempty" jsonschema:"spread requests at random with the same average rate, as real traffic arrives in bursts"`
-	Seed     uint64       `json:"seed,omitempty" jsonschema:"with poisson, repeat the same arrival times"`
+	Rate     float64       `json:"rate,omitempty" jsonschema:"requests per second, held for duration; give this and duration, or stages"`
+	Duration string        `json:"duration,omitempty" jsonschema:"how long to send at rate, such as 10s"`
+	Stages   []StageInput  `json:"stages,omitempty" jsonschema:"a load profile of steps and ramps, instead of rate and duration"`
+	Poisson  bool          `json:"poisson,omitempty" jsonschema:"spread requests at random with the same average rate, as real traffic arrives in bursts"`
+	Seed     uint64        `json:"seed,omitempty" jsonschema:"with poisson, repeat the same arrival times"`
 	Journey  *JourneyInput `json:"journey,omitempty" jsonschema:"a journey scenario instead of sending one request at a time; rate is then the session rate, and every step is checked and extracted by the scenario"`
 }
 
@@ -125,6 +125,7 @@ type JourneyOutput struct {
 	SessionsStarted   uint64            `json:"sessions_started" jsonschema:"sessions scheduled"`
 	SessionsCompleted uint64            `json:"sessions_completed" jsonschema:"sessions that ran every step"`
 	SessionsAborted   uint64            `json:"sessions_aborted" jsonschema:"sessions that ended early"`
+	SessionsFailed    uint64            `json:"sessions_failed" jsonschema:"sessions with at least one failed step or bad status"`
 	Failures          map[string]uint64 `json:"failures,omitempty" jsonschema:"counts by failure kind: render, check, extraction"`
 }
 
@@ -144,6 +145,29 @@ workers, timeout and stream messages have ceilings that a refusal names. Do not 
 refusal: tell the operator.`
 
 func (s *service) addTools(srv *mcp.Server) {
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "plan_test",
+		Title:       "Preview a load test without sending traffic",
+		Description: "Validate the same workload as load_test, estimate its traffic and scheduled time, and show the shared budget. Planning does not send load or reserve budget. Pass plan_id to run_plan.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: ptr(false), OpenWorldHint: ptr(true)},
+	}, s.planTest)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "run_plan",
+		Title:       "Execute a previously planned load test",
+		Description: "Run the workload saved by plan_test using only its plan_id. Plans are temporary and may be executed once. Execution checks target policy and remaining shared budget again.",
+		Annotations: &mcp.ToolAnnotations{OpenWorldHint: ptr(true), DestructiveHint: ptr(false)},
+	}, s.runPlan)
+	s.addRunTools(srv)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "explain_run", Title: "Explain a load test and suggest a next step",
+		Description: "Read a run's report by ID and explain generator limits, late dispatch, or insufficient evidence. Give a baseline to also explain a comparable regression. Returns evidence and a suggested action without starting any load.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, s.explainRun)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "check_regression", Title: "Run a bounded regression check",
+		Description: "Run a workload against a named saved baseline and return a regression verdict with evidence. Requires explicit request and scheduled duration caps. Checks baseline compatibility, target policy and shared budget before sending load.",
+		Annotations: &mcp.ToolAnnotations{OpenWorldHint: ptr(true), DestructiveHint: ptr(false)},
+	}, s.checkRegression)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "load_test",
 		Title:       "Load test an HTTP or gRPC service",
@@ -168,6 +192,18 @@ func (s *service) addTools(srv *mcp.Server) {
 		Description: compareDescription,
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.compareRuns)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "save_baseline",
+		Title:       "Save a run as a durable baseline",
+		Description: saveBaselineDescription,
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: ptr(false)},
+	}, s.saveBaseline)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "list_baselines",
+		Title:       "List saved baselines",
+		Description: "List named baselines saved in the configured baseline directory. Use a baseline name as compare_runs.baseline.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, s.listBaselines)
 	srv.AddResourceTemplate(&mcp.ResourceTemplate{
 		URITemplate: runURIPrefix + "{run_id}",
 		Name:        "run",
@@ -258,6 +294,9 @@ func (s *service) config(ctx context.Context, in LoadTestInput) (cfg gmeter.Conf
 			if err != nil || d <= 0 {
 				return cfg, 0, fmt.Errorf("stage %d: duration %q is not a positive duration such as 30s", i+1, st.Duration)
 			}
+			if d > s.policy.withDefaults().MaxDuration-total {
+				return cfg, 0, fmt.Errorf("stage %d would exceed the server's duration limit (-max-duration)", i+1)
+			}
 			cfg.Stages = append(cfg.Stages, gmeter.Stage{Duration: d, From: st.From, To: st.To})
 			total += d
 			peak = max(peak, st.From, st.To)
@@ -328,25 +367,55 @@ func isWriteMethod(m string) bool {
 // runLoad runs the load and records the run. It returns the gmeter.Result as
 // well, for a tool that judges it.
 func (s *service) runLoad(ctx context.Context, req *mcp.CallToolRequest, in LoadTestInput) (LoadTestResult, *gmeter.Result, error) {
-	cfg, total, err := s.config(ctx, in)
+	load, err := s.prepareLoad(ctx, in)
 	if err != nil {
 		return LoadTestResult{}, nil, err
 	}
-	stop := reportProgress(ctx, req, "load test", total)
-	started := time.Now()
-	res, err := gmeter.Run(ctx, cfg)
-	stop()
+	release, err := s.budget.begin()
 	if err != nil {
 		return LoadTestResult{}, nil, err
+	}
+	defer release()
+	if err := s.budget.charge(load.cost); err != nil {
+		return LoadTestResult{}, nil, err
+	}
+	id, sum, res, err := s.executeLoad(ctx, req, load)
+	if err != nil {
+		return LoadTestResult{}, nil, err
+	}
+	out := resultOf(sum)
+	out.RunID = id
+	return out, res, nil
+}
+
+func (s *service) executeLoad(ctx context.Context, req *mcp.CallToolRequest, load preparedLoad) (string, report.Summary, *gmeter.Result, error) {
+	stop := reportProgress(ctx, req, "load test", load.cost.duration)
+	defer stop()
+	sum, res, err := runPrepared(ctx, load)
+	if err != nil {
+		return "", report.Summary{}, nil, err
+	}
+	return s.runs.add(sum), sum, res, nil
+}
+
+func runPrepared(ctx context.Context, load preparedLoad) (report.Summary, *gmeter.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return report.Summary{}, nil, err
+	}
+	cfg := load.cfg
+	started := time.Now()
+	res, err := gmeter.Run(ctx, cfg)
+	if err != nil {
+		return report.Summary{}, nil, err
 	}
 	sum, err := summarize(res)
 	if err != nil {
-		return LoadTestResult{}, nil, err
+		return report.Summary{}, nil, err
 	}
 	sum.Run = runInfo(cfg, started, res.JourneyStats())
-	out := resultOf(sum)
-	out.RunID = s.runs.add(sum)
-	return out, res, nil
+	sum.Run.WorkloadFingerprint = load.fingerprint
+	sum.Run.Incomplete = ctx.Err() != nil
+	return sum, res, nil
 }
 
 // summarize reads the report a Result writes, which is the one record of a run
@@ -363,18 +432,26 @@ func summarize(res *gmeter.Result) (report.Summary, error) {
 	return sum, nil
 }
 
-// runInfo says what was run, so that two runs can be checked for being alike. The
-// URL loses any password, and headers are never recorded.
+// runInfo records the readable setup. Sensitive request details are represented
+// only by the workload fingerprint.
 func runInfo(cfg gmeter.Config, started time.Time, journey *runner.JourneyResult) report.RunInfo {
 	info := report.RunInfo{
-		URL: redact(cfg.URL), Method: cfg.Method, Workers: cfg.Workers, Arrivals: "even",
-		Seed: cfg.Seed, StartedAt: started.UTC().Format(time.RFC3339),
+		URL: targetOrigin(cfg.URL), Method: cfg.Method, Workers: effectiveWorkers(cfg), Arrivals: "even",
+		TimeoutSeconds: effectiveTimeout(cfg).Seconds(),
+		Seed:           cfg.Seed, StartedAt: started.UTC().Format(time.RFC3339),
 	}
+	var profile []string
+	for _, stage := range loadStages(cfg) {
+		info.DurationSeconds += stage.Duration.Seconds()
+		profile = append(profile, stage.String())
+	}
+	info.Profile = strings.Join(profile, ",")
 	if cfg.Poisson {
 		info.Arrivals = "poisson"
 	}
 	if cfg.GRPC != nil {
 		info.Method = "gRPC " + cfg.GRPC.Method
+		info.Protocol, info.StreamSend, info.StreamRecv = "gRPC", cfg.GRPC.SendMessages, cfg.GRPC.RecvMessages
 	} else if info.Method == "" {
 		info.Method = http.MethodGet
 	}
@@ -385,11 +462,9 @@ func runInfo(cfg gmeter.Config, started time.Time, journey *runner.JourneyResult
 			SessionsStarted:   journey.SessionsStarted,
 			SessionsCompleted: journey.SessionsCompleted,
 			SessionsAborted:   journey.SessionsAborted,
+			SessionsFailed:    journey.SessionsFailed,
 			Failures:          journey.Failures,
 		}
-	}
-	if cfg.Workers == 0 {
-		info.Workers = 50
 	}
 	if cfg.HTTP2 {
 		info.Protocol = "HTTP/2"
@@ -397,13 +472,18 @@ func runInfo(cfg gmeter.Config, started time.Time, journey *runner.JourneyResult
 	return info
 }
 
-func redact(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.User == nil {
-		return raw
+func targetOrigin(raw string) string {
+	if !strings.Contains(raw, "://") {
+		raw = "//" + raw // gRPC host:port
 	}
-	u.User = nil
-	return u.String()
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	if u.Scheme == "" {
+		return u.Host
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 func latency(l report.Latency) LatencyMS {
@@ -422,6 +502,7 @@ func journeyOf(j *report.JourneyInfo) *JourneyOutput {
 		SessionsStarted:   j.SessionsStarted,
 		SessionsCompleted: j.SessionsCompleted,
 		SessionsAborted:   j.SessionsAborted,
+		SessionsFailed:    j.SessionsFailed,
 		Failures:          j.Failures,
 	}
 }

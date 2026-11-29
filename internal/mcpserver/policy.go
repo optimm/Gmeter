@@ -5,6 +5,7 @@ package mcpserver
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"strings"
@@ -26,6 +27,9 @@ type Policy struct {
 	MaxWorkers        int           // requests in flight, which is also connections
 	MaxTimeout        time.Duration // how long one request, gRPC stream included, may take
 	MaxStreamMessages int           // messages one streaming call may send or read
+	MaxTotalRequests  int64         // scheduled request units across the server lifetime
+	MaxTotalDuration  time.Duration // scheduled load time across the server lifetime
+	MaxConcurrentRuns int           // simultaneous load calls, including capacity searches
 
 	// AllowWriteScenarios lets a journey scenario declare mutating methods
 	// (POST, PUT, PATCH, DELETE). Off by default: a journey an agent reads
@@ -47,6 +51,9 @@ const (
 	DefaultMaxWorkers        = 200
 	DefaultMaxTimeout        = time.Minute
 	DefaultMaxStreamMessages = 100
+	DefaultMaxTotalRequests  = 1_000_000
+	DefaultMaxTotalDuration  = 30 * time.Minute
+	DefaultMaxConcurrentRuns = 1
 )
 
 func (p Policy) withDefaults() Policy {
@@ -64,6 +71,15 @@ func (p Policy) withDefaults() Policy {
 	}
 	if p.MaxStreamMessages <= 0 {
 		p.MaxStreamMessages = DefaultMaxStreamMessages
+	}
+	if p.MaxTotalRequests <= 0 {
+		p.MaxTotalRequests = DefaultMaxTotalRequests
+	}
+	if p.MaxTotalDuration <= 0 {
+		p.MaxTotalDuration = DefaultMaxTotalDuration
+	}
+	if p.MaxConcurrentRuns <= 0 {
+		p.MaxConcurrentRuns = DefaultMaxConcurrentRuns
 	}
 	if p.lookup == nil {
 		p.lookup = func(ctx context.Context, host string) ([]net.IP, error) {
@@ -175,6 +191,8 @@ func (p Policy) allows(host string, ips []net.IP) bool {
 func (p Policy) CheckLoad(rate float64, duration time.Duration, workers int) error {
 	p = p.withDefaults()
 	switch {
+	case math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0:
+		return fmt.Errorf("rate must be finite and non-negative, got %v", rate)
 	case rate > p.MaxRate:
 		return fmt.Errorf("rate %.0f/s is over this server's limit of %.0f/s: it can be raised with -max-rate", rate, p.MaxRate)
 	case duration > p.MaxDuration:
@@ -248,8 +266,8 @@ func (p Policy) Validate() error {
 		}
 	}
 	switch {
-	case p.MaxRate < 0:
-		return fmt.Errorf("the rate limit cannot be negative")
+	case math.IsNaN(p.MaxRate) || math.IsInf(p.MaxRate, 0) || p.MaxRate < 0:
+		return fmt.Errorf("the rate limit must be finite and non-negative")
 	case p.MaxDuration < 0:
 		return fmt.Errorf("the duration limit cannot be negative")
 	case p.MaxWorkers < 0:
@@ -258,6 +276,12 @@ func (p Policy) Validate() error {
 		return fmt.Errorf("the timeout limit cannot be negative")
 	case p.MaxStreamMessages < 0:
 		return fmt.Errorf("the stream messages limit cannot be negative")
+	case p.MaxTotalRequests < 0:
+		return fmt.Errorf("the total request limit cannot be negative")
+	case p.MaxTotalDuration < 0:
+		return fmt.Errorf("the total load duration limit cannot be negative")
+	case p.MaxConcurrentRuns < 0:
+		return fmt.Errorf("the concurrent runs limit cannot be negative")
 	}
 	return nil
 }
@@ -270,6 +294,7 @@ func (p Policy) Describe() string {
 		hosts = "loopback and " + strings.Join(p.Allow, ", ")
 	}
 	msg := fmt.Sprintf("targets: %s; at most %.0f requests/s, %v per run, %d workers, %v per request, %d messages per stream", hosts, p.MaxRate, p.MaxDuration, p.MaxWorkers, p.MaxTimeout, p.MaxStreamMessages)
+	msg += fmt.Sprintf("; server lifetime budget: %d request units, %v of scheduled load, %d concurrent runs", p.MaxTotalRequests, p.MaxTotalDuration, p.MaxConcurrentRuns)
 	if p.AllowWriteScenarios {
 		msg += "; write scenarios enabled"
 	}

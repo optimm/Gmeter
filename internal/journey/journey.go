@@ -10,9 +10,14 @@
 package journey
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -22,32 +27,32 @@ import (
 
 // Scenario is the strict YAML schema of a scenario file.
 type Scenario struct {
-	Name  string            `yaml:"name"`
-	Seed  uint64            `yaml:"seed,omitempty"`
-	Feeds map[string]*Feed  `yaml:"feeds,omitempty"`
-	Steps []*Step           `yaml:"steps"`
+	Name  string           `yaml:"name"`
+	Seed  uint64           `yaml:"seed,omitempty"`
+	Feeds map[string]*Feed `yaml:"feeds,omitempty"`
+	Steps []*Step          `yaml:"steps"`
 }
 
 // Step is one step of a session.
 type Step struct {
-	Name      string            `yaml:"name"`
-	Method    string            `yaml:"method,omitempty"`
-	Path      string            `yaml:"path"`
-	Think     string            `yaml:"think,omitempty"`
-	Headers   map[string]string `yaml:"headers,omitempty"`
-	Body      string            `yaml:"body,omitempty"`
-	Check     *CheckSpec        `yaml:"check,omitempty"`
+	Name      string                  `yaml:"name"`
+	Method    string                  `yaml:"method,omitempty"`
+	Path      string                  `yaml:"path"`
+	Think     string                  `yaml:"think,omitempty"`
+	Headers   map[string]string       `yaml:"headers,omitempty"`
+	Body      string                  `yaml:"body,omitempty"`
+	Check     *CheckSpec              `yaml:"check,omitempty"`
 	Extract   map[string]*ExtractSpec `yaml:"extract,omitempty"`
-	OnFailure string            `yaml:"on_failure,omitempty"` // "" or "continue"
+	OnFailure string                  `yaml:"on_failure,omitempty"` // "" or "continue"
 }
 
 // CheckSpec is the compiled checks of one step: the response must satisfy
 // them, or the session fails at the step.
 type CheckSpec struct {
-	Status  any               `yaml:"status,omitempty"` // a status, a range, or a list of either
-	Header  map[string]OpSpec `yaml:"header,omitempty"` // header name -> op
-	Body    *OpSpec           `yaml:"body,omitempty"`   // the response body
-	JSON    map[string]OpSpec `yaml:"json,omitempty"`   // JSON path -> op
+	Status any               `yaml:"status,omitempty"` // a status, a range, or a list of either
+	Header map[string]OpSpec `yaml:"header,omitempty"` // header name -> op
+	Body   *OpSpec           `yaml:"body,omitempty"`   // the response body
+	JSON   map[string]OpSpec `yaml:"json,omitempty"`   // JSON path -> op
 }
 
 // OpSpec is one check or check-op: exists, equals or matches.
@@ -59,10 +64,10 @@ type OpSpec struct {
 
 // ExtractSpec is one extracted value: session var name -> how to read it.
 type ExtractSpec struct {
-	From     string `yaml:"from"`              // "json", "header" or "regex" (default "json")
-	Path     string `yaml:"path"`              // JSON path, header name or regex text
-	Group    int    `yaml:"group,omitempty"`   // regex group (regex only)
-	Header   string `yaml:"header,omitempty"`  // regex: the header to match instead of the body
+	From     string `yaml:"from"`             // "json", "header" or "regex" (default "json")
+	Path     string `yaml:"path"`             // JSON path, header name or regex text
+	Group    int    `yaml:"group,omitempty"`  // regex group (regex only)
+	Header   string `yaml:"header,omitempty"` // regex: the header to match instead of the body
 	Optional bool   `yaml:"optional,omitempty"`
 }
 
@@ -71,19 +76,19 @@ type ExtractSpec struct {
 // templates, bad checks or a missing CSV column — is an error here, before
 // any request is sent.
 func Compile(path string) (*runner.Journey, error) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("journey: %w", err)
-	}
-	if fi.Size() > ScenarioMaxFileBytes {
-		return nil, fmt.Errorf("journey %s: the scenario is over %d bytes", path, ScenarioMaxFileBytes)
-	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("journey: %w", err)
 	}
 	defer f.Close()
-	sc, err := decodeScenario(f)
+	source, err := io.ReadAll(io.LimitReader(f, ScenarioMaxFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("journey: %w", err)
+	}
+	if len(source) > ScenarioMaxFileBytes {
+		return nil, fmt.Errorf("journey %s: the scenario is over %d bytes", path, ScenarioMaxFileBytes)
+	}
+	sc, err := decodeScenario(bytes.NewReader(source))
 	if err != nil {
 		return nil, fmt.Errorf("journey %s: %w", filepath.Base(path), err)
 	}
@@ -138,12 +143,31 @@ func Compile(path string) (*runner.Journey, error) {
 		}
 		j.Steps = append(j.Steps, st)
 	}
+	// Hash the exact source and the feed rows that were loaded for this run.
+	// A plan keeps this snapshot even when files change before execution.
+	sort.Slice(feeds, func(i, j int) bool { return feeds[i].Name < feeds[j].Name })
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	if err := enc.Encode(sha256.Sum256(source)); err != nil {
+		return nil, err
+	}
+	for _, feed := range feeds {
+		if err := enc.Encode(feed.Name); err != nil {
+			return nil, err
+		}
+		for _, row := range feed.Rows {
+			if err := enc.Encode(row); err != nil {
+				return nil, err
+			}
+		}
+	}
+	h.Sum(j.ContentDigest[:0])
 	return j, nil
 }
 
 // decodeScenario reads the YAML and refuses unknown fields, so a scenario that
 // spells a field wrong fails here rather than being silently ignored.
-func decodeScenario(f *os.File) (*Scenario, error) {
+func decodeScenario(f io.Reader) (*Scenario, error) {
 	dec := yaml.NewDecoder(f)
 	dec.KnownFields(true)
 	var sc Scenario

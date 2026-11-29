@@ -5,7 +5,7 @@ Back to the [README](../README.md).
 ## Using it from an AI agent (`gmeter mcp`)
 
 `gmeter mcp` serves Gmeter over the [Model Context Protocol](https://modelcontextprotocol.io), on stdin and stdout, so
-an AI agent can load test a service and read an answer it can rely on. It is the Go package above behind four
+an AI agent can load test a service and read an answer it can rely on. It is the Go package above behind twelve
 tools, in the same binary: nothing more to install.
 
 Add it to your client:
@@ -33,15 +33,97 @@ container "loopback" is the container, not your machine, so to reach a service o
 
 | Tool | What it does |
 |---|---|
+| `plan_test` | Validates a proposed `load_test` and shows the scheduled traffic, duration, and remaining shared budget without sending test traffic. |
+| `run_plan` | Executes a saved plan by ID and returns the same report as `load_test`. |
+| `start_run` | Starts a planned test in the background and returns its run ID immediately. |
+| `get_run` | Returns the run's state, progress, and final or partial result when available. |
+| `explain_run` | Interprets a run's evidence and suggests what to check next. Supply a baseline to explain a regression. |
+| `cancel_run` | Requests that an active run stop. Fetch its final state and partial report with `get_run`. |
 | `load_test` | Sends a constant or shaped load (`rate` and `duration`, or `stages`) at an HTTP URL or a gRPC method (unary or streaming), or a [journey](journeys.md) scenario (`journey: {file: "name.yaml", rate: 5, duration: "10s"}`), and reports the result. |
 | `find_capacity` | Finds the highest rate that meets a target such as `p99=50ms`, like `gmeter find`. |
-| `check_slo` | Runs a load and answers yes or no against a target, with the reasons it was missed. |
-| `compare_runs` | Compares two runs made in the session, by `run_id`, and flags a p99 regression. |
+| `check_slo` | Checks an SLO at the requested load and returns `met`, `missed`, or `inconclusive` with evidence. |
+| `check_regression` | Runs a reusable workload against a named baseline within explicit traffic caps and returns one regression verdict with evidence. |
+| `compare_runs` | Compares matching workloads and returns `passed`, `regressed`, or `inconclusive` for corrected p99 and an optional error rate threshold. |
+| `save_baseline` | Saves a run under a stable name for comparisons across server restarts. |
+| `list_baselines` | Lists the saved baseline names and source run IDs. |
 
-A run's full report, with its latency histograms, can be read as the resource `gmeter://runs/{run_id}`. Runs are kept
-only as long as the server process runs.
+A run's full report, with its latency histograms, can be read as the resource `gmeter://runs/{run_id}`. Start Gmeter
+with `-run-dir DIR` to retain background reports across restarts, and `-baseline-dir DIR` to enable durable baselines. An agent can save
+a completed run with `save_baseline`, find it later with `list_baselines`, then pass its name to `compare_runs` after
+restarting Gmeter. Baseline files contain the saved run report and are created with owner-only permissions.
 
-Every result starts with a `summary` in a sentence or two and a `verdict` of `ok`, `errors` or `generator_limited`, then the
+### Previewing and running a test
+
+Call `plan_test` with the same arguments as `load_test`. It can resolve the target's hostname and
+read a local journey file. It does not connect to the target. For gRPC, method availability and the
+request's protobuf schema are checked when the run connects.
+
+Read `ready`, `request_units`, `load_seconds`, and `budget`. When the workload fits the remaining
+request and time budgets, the tool returns a `plan_id` even if all run slots are temporarily occupied.
+Pass only that ID to `run_plan`. A plan lasts 10 minutes, is kept in memory on this server, and can be
+started once. Plans retain the compiled journey and the supplied request settings. Planning does not
+reserve capacity. The server checks the target policy and available budget again before starting.
+
+### Reusing a regression check
+
+Capture a completed run on a known-good deployment and save it with `save_baseline`. Keep the baseline
+directory configured with `-baseline-dir` across checks. Reuse the same workload and URL after deploying
+the candidate. Save the `check_regression` arguments alongside the deployment configuration so an MCP
+client can submit the same check each time. For example:
+
+```json
+{
+  "baseline": "staging-release-1",
+  "workload": {
+    "url": "https://staging.example.com/api/health",
+    "rate": 20,
+    "duration": "10s",
+    "workers": 4
+  },
+  "max_request_units": 200,
+  "max_load_duration": "10s",
+  "threshold_pct": 20,
+  "error_threshold_points": 0
+}
+```
+
+For this example, the operator allows `staging.example.com` in the MCP server configuration.
+Keep credentials in the client environment and inject them into the tool arguments if needed.
+The payload caps a single check. The shared server budget and target policy still apply.
+Scheduled duration excludes drain time. The tool checks the fingerprint and the baseline's
+evidence before generating traffic. Use `plan_test` with the inner `workload` to preview its cost.
+
+Proceed only when `outcome` is `passed`. A `regressed` result exceeded a threshold.
+An `inconclusive` result has insufficient evidence, with reasons in the response.
+Tool errors cover invalid input, policy or budget refusal, and execution failures.
+When the test produces a report, the response includes the run ID, scheduled cost, reasons,
+and an explanation with measured evidence and a suggested next step. The report is available
+as `gmeter://runs/{run_id}` during the MCP session.
+
+CI can capture a named baseline and check a candidate using the same JSON payload with
+[`gmeter regression`](ci.md#run-the-agents-regression-check-in-ci).
+
+### Running in the background
+
+Pass the `plan_id` to `start_run` instead of `run_plan` to receive a `run_id` as soon as Gmeter
+accepts the test. Both tools claim the plan once and charge the same shared budget. Poll
+`get_run` by `run_id` for elapsed time and the latest live counters, sampled once per second.
+The scheduled load window can end while requests are still finishing.
+
+`cancel_run` moves an active run to `canceling` and signals it to stop. Poll until `canceled`
+to retrieve the partial result, if the run made it past setup. Under normal completion the
+state is `completed`; a test that could not run ends as `failed`. Canceled and interrupted
+reports can be inspected, and Gmeter treats them as inconclusive in comparisons.
+
+For stdio clients, Gmeter stops active tests when the connection closes. With `-run-dir DIR`,
+use the same directory after reconnecting and call `get_run` with the original ID. Completed
+background reports remain available. Tests stopped by shutdown show `interrupted`, with a
+partial report if Gmeter managed to save one. A replacement server does not restart an
+interrupted load test. Use a private directory for each running server. Without `-run-dir`,
+run results are held in memory. Synchronous results can be kept across restarts with
+`save_baseline`.
+
+Every load report includes a `summary` in a sentence or two and a `verdict` of `ok`, `errors` or `generator_limited`, then the
 counts, the statuses and errors, and the **corrected** latency (from when each request was due, what users saw) next to
 the **service** latency (from when it was sent, what a closed-loop tester would report). `generator_limited` means
 Gmeter could not keep time (timer lag p99 over 5ms), so the latencies describe the generator and not the
@@ -49,6 +131,64 @@ server; `generator_reason` says which signal fired. A generator that has run out
 timers is not caught and only gets the late-dispatch warning. The tool descriptions tell the agent to run it
 again, lower, rather than conclude anything from it. `check_slo` and `find_capacity` do not pass such a run, for
 the same reason `gmeter find` does not. Long calls send progress updates if the client asks for them.
+
+### Explaining a run
+
+Call `explain_run` with a `run_id`. Supply `baseline` and, optionally, the same thresholds as
+`compare_runs` to include a regression diagnosis. The result contains a diagnosis, measured
+evidence, and one suggested action. The tool reads existing reports and sends no traffic.
+
+Timer lag measures when the scheduler woke up. Late dispatches count arrivals that the
+scheduler reached after their due time. Where recorded, queue p99 measures delay until
+send, and response wait p99 measures from the request being written to the first byte.
+Slow replies can keep workers busy, so late dispatch or queueing alone does not establish
+a cause. Missing phase measurements are omitted.
+
+A regression diagnosis uses the same verdict as `compare_runs`. When corrected p99 regresses,
+the tool can point to the matching journey step or stage with the largest absolute p99 increase.
+It requires at least 100 latency samples on each side of that breakdown. A location is a place
+to investigate. Partial, unfinished, or otherwise inconclusive reports return the evidence that
+is available and explain what is missing.
+
+### Reading an SLO result
+
+Read `outcome` first. The compatibility field `pass` is true only for `met`. A `missed` outcome
+means the delivered workload exceeded the latency or error limit. An `inconclusive` outcome means
+the generator could not keep time, the run had missing or late starts, or the run lacked the samples
+needed to judge the target. The `reasons` list explains the outcome, and `run` contains the original load report.
+
+The `evidence` object gives the configured average rate, planned window, realized arrival count,
+and starts within that window. Each start belongs to the stage where the arrival was due and must
+occur before that stage ends. Workers can finish during drain without reducing the started rate.
+For Poisson arrivals, the realized schedule determines the expected count. A journey counts starts
+in sessions and measures corrected latency in journey steps. Evidence gives the requested quantile
+as a fraction, its limit and observed value in milliseconds when samples exist, the sample count,
+and the observed and allowed error rates. `error_count` and `error_denominator` show the counts behind
+the rate. For requests, the error rate counts failed requests and bad statuses per scheduled request.
+For journeys, it counts sessions with at least one failed step or bad status per scheduled session.
+
+### Reading a comparison
+
+Read `outcome` first. `passed` means corrected p99 stayed within `threshold_pct` (default 20%) and
+the error rise stayed within `error_threshold_points` if configured. For example, set
+`error_threshold_points: 0` to flag any increase, or `0.5` to allow a rise from 1% to 1.5%.
+Error rates count failed requests for HTTP and gRPC and failed sessions for journeys. Omitting
+the error threshold still reports the change.
+
+`regressed` means at least one configured threshold was exceeded on comparable runs. A measured
+error regression can be conclusive even when failures leave too few latency samples.
+`inconclusive` means Gmeter could not verify workload identity, a generator was limited, arrivals
+were dropped, or it lacked evidence to decide the outcome. A late-dispatch warning alone is
+advisory. The compatibility field `regressed` and the optional `errors_regressed` are raw numerical
+checks. Read `outcome` and `reasons` when making decisions.
+
+New MCP runs carry a keyed workload fingerprint of the target, request settings, load profile,
+and, for journeys, the scenario file and loaded CSV rows. Changes to these inputs make the
+comparison inconclusive. Reports show the target origin and store the fingerprint instead of
+raw paths, query strings, credentials, headers, or request bodies. The server keeps the key in
+`-baseline-dir` so it can compare across restarts. Keep that directory private and keep its
+`.workload-key` with the baselines. Older baselines that lack a fingerprint remain readable;
+capture a new named baseline to get a conclusive comparison.
 
 ### What the agent may do
 
@@ -61,6 +201,17 @@ An agent that can send load is not the owner of what it sends it to, so the serv
   are refused whatever you allow.
 - **Load.** At most `-max-rate` requests per second (default 1000), `-max-duration` per run or per trial of a search
   (default 2m) and `-max-workers` in flight (default 200). A search never goes above `-max-rate`.
+- **Shared budget.** All load tools draw from `-max-total-requests` (default 1,000,000 request units)
+  and `-max-total-duration` (default 30m of scheduled load). The budgets reset on server restart.
+  `-max-concurrent-runs` (default 1) limits active load calls, with a capacity search holding one
+  slot for the whole search. Each admission charges the full schedule up front, including a
+  canceled run. A capacity search charges each warmup and measurement together before the trial
+  starts, including confirmation trials. If it runs out partway through, the result sets
+  `incomplete` and `stop_reason`.
+- **Budget units.** One scheduled HTTP request counts as one unit. A journey session counts one
+  unit per step, and a gRPC call counts at least one unit or the configured outbound messages per
+  stream, whichever is greater. These are scheduled load units. They exclude protocol setup,
+  transport retries, and time spent draining.
 - **One request.** `-max-timeout` (default 1m) bounds the `timeout` an agent may ask for. `-max-stream-messages`
   (default 100) bounds `send_messages` and `recv_messages` **each**: a gRPC stream is one scheduled request but can
   carry many messages, so the message cap is separate from the rate cap. A call with 100 messages at 10 streams/s
@@ -81,6 +232,19 @@ claude mcp add gmeter -- gmeter mcp -allow staging.example.com -max-rate 500 \
 For journeys, add `-scenario-dir DIR` (a directory of named scenario files,
 see [journeys](journeys.md)); `load_test` then accepts the `journey` input.
 
+To keep named baselines between client sessions, configure a directory when starting Gmeter:
+
+```json
+{
+  "mcpServers": {
+    "gmeter": { "command": "gmeter", "args": ["mcp", "-baseline-dir", "/path/to/gmeter-baselines"] }
+  }
+}
+```
+
+After a run, call `save_baseline` with its `run_id` and a name such as `main`. A name can be saved once. Use a new
+name for a later baseline, then compare the two names with `compare_runs`.
+
 The policy in force is printed to stderr when the server starts. Stdout carries only the protocol.
 
 ### What it leaves out
@@ -89,5 +253,3 @@ The policy in force is printed to stderr when the server starts. Stdout carries 
   schemas come from server reflection.
 - The headers and body an agent passes are sent as given. Gmeter does not record them in a run's report, but they are in
   the agent's own context, so do not give an agent a credential you would not give its transcript.
-- The limits stop one call from doing much harm, not many calls from adding up: an agent that asks again and again can
-  send as much as it likes in total. Stop the server to stop it.

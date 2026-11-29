@@ -110,3 +110,43 @@ In diff mode a second block contains the comparison, including the `REGRESSION` 
 [Reading the report](reading-the-report.md#reading-the-generator-line) explains the generator line: if it says
 `generator.limited`, an SLO gate will not pass the run, because the numbers may describe the generator rather than the
 server. [Comparing runs](comparing-runs.md) explains what `gmeter diff` checks and how its thresholds are measured.
+
+## Run the agent's regression check in CI
+
+`gmeter regression` accepts the same [JSON payload as the MCP regression tool](mcp.md#reusing-a-regression-check).
+On the known-good deployment, capture the baseline named in the config:
+
+```sh
+gmeter regression -capture-baseline -config regression.json -baseline-dir "$GMETER_BASELINES" \
+  -allow staging.example.com -json baseline-capture.json
+```
+
+Capture saves a new baseline only if the run completes with usable corrected latency, no dropped arrivals,
+a generator that stayed within its measured limits, and no failed requests or journey sessions. Use a fresh
+name for each baseline. An existing name is refused before the test starts. You can also use a baseline saved
+with MCP's `save_baseline`.
+
+Make the same baseline directory available to the candidate job, including its private `.workload-key`.
+Preserve owner-only permissions on the key. Keep the workload settings and URL identical across deployments.
+Run the gate on the candidate:
+
+```sh
+gmeter regression -config regression.json -baseline-dir "$GMETER_BASELINES" \
+  -allow staging.example.com -json regression-result.json
+```
+
+Both invocations use `-allow` for an approved target outside loopback. For a named journey, also pass `-scenario-dir`.
+The JSON payload supplies the per-run request and time caps. The command applies the same operator limits as
+`gmeter mcp`. Keep any credentials out of checked-in config and inject them into the payload in CI.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The gate passed, or capture saved a baseline. |
+| 1 | Regressed. The candidate exceeded a configured threshold. |
+| 2 | Command error, such as invalid config, target policy refusal, a duplicate baseline name, or an output error. |
+| 3 | Inconclusive. The evidence could not support a comparison or a new baseline. |
+
+The command writes JSON to stdout by default. Use `-json` to write a CI artifact outside the baseline directory.
+Capture returns `outcome: "captured"` with the new baseline's identity or `outcome: "inconclusive"` with the reasons
+it was rejected. When a test produces a report, the result includes measured evidence and a suggested next step.
+Command errors are reported on stderr. If writing the capture result fails, the baseline may already have been saved.

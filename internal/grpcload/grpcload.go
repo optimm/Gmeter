@@ -79,29 +79,39 @@ type Caller struct {
 	send, recv    int
 }
 
+// Validate checks the options that can be checked without a connection.
+func (o Options) Validate() error {
+	_, _, err := o.validate()
+	return err
+}
+
+func (o Options) validate() (string, string, error) {
+	service, method, err := splitMethod(o.Method)
+	if err != nil {
+		return "", "", err
+	}
+	switch {
+	case o.SendMessages < 0:
+		return "", "", fmt.Errorf("grpc: send_messages must be at least 0, got %d", o.SendMessages)
+	case o.RecvMessages < 0:
+		return "", "", fmt.Errorf("grpc: recv_messages must be at least 0, got %d", o.RecvMessages)
+	case o.Conns < 0:
+		return "", "", fmt.Errorf("grpc: connections must be at least 1, got %d", o.Conns)
+	case o.Plaintext && o.TLS != nil:
+		return "", "", errors.New("grpc: a plaintext connection has no TLS to configure")
+	}
+	return service, method, nil
+}
+
 // Dial opens the connections, waits until every one is ready (so connecting is
 // not part of the test), finds the method and builds the request. ctx bounds
 // all of it. Nothing is sent to the method itself.
 func Dial(ctx context.Context, o Options) (*Caller, error) {
-	service, method, err := splitMethod(o.Method)
+	service, method, err := o.validate()
 	if err != nil {
 		return nil, err
 	}
-	switch {
-	case o.SendMessages < 0:
-		return nil, fmt.Errorf("grpc: send_messages must be at least 0, got %d", o.SendMessages)
-	case o.RecvMessages < 0:
-		return nil, fmt.Errorf("grpc: recv_messages must be at least 0, got %d", o.RecvMessages)
-	}
-	switch {
-	case o.Conns < 0:
-		return nil, fmt.Errorf("grpc: connections must be at least 1, got %d", o.Conns)
-	case o.Conns == 0:
-		o.Conns = 1
-	}
-	if o.Plaintext && o.TLS != nil {
-		return nil, errors.New("grpc: a plaintext connection has no TLS to configure")
-	}
+	o.Conns = max(1, o.Conns)
 	var files *protoregistry.Files
 	if o.Protoset != nil {
 		if files, err = parseProtoset(o.Protoset); err != nil {

@@ -32,7 +32,7 @@ func connect(t *testing.T, opts Options) *mcp.ClientSession {
 
 // call runs a tool and returns its structured result, or the text of the error
 // the tool reported.
-func call(t *testing.T, cs *mcp.ClientSession, tool string, args map[string]any, out any) (errText string) {
+func call(t *testing.T, cs *mcp.ClientSession, tool string, args any, out any) (errText string) {
 	t.Helper()
 	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: tool, Arguments: args})
 	if err != nil {

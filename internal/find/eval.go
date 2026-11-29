@@ -90,7 +90,13 @@ func Evaluate(slo SLO, rate float64, st runner.StageResult, res *runner.Result) 
 		o.Reasons = []string{"no requests were sent"}
 		return Fail, o
 	}
-	o.ErrorRate = float64(st.Failed+st.BadStatus) / float64(st.Scheduled)
+	if res.Journey != nil {
+		if res.Journey.SessionsStarted > 0 {
+			o.ErrorRate = float64(res.Journey.SessionsFailed) / float64(res.Journey.SessionsStarted)
+		}
+	} else {
+		o.ErrorRate = float64(st.Failed+st.BadStatus) / float64(st.Scheduled)
+	}
 	if st.Corrected.Count() > 0 {
 		o.Observed = st.Corrected.Quantile(slo.Quantile)
 	}

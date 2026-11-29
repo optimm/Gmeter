@@ -10,6 +10,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/optimm/Gmeter"
+	"github.com/optimm/Gmeter/internal/pacer"
 )
 
 // CapacityInput is what the find_capacity tool takes.
@@ -47,6 +48,7 @@ type CapacityResult struct {
 	ConfirmRuns      int           `json:"confirm_runs"`
 	Trials           []TrialOutput `json:"trials"`
 	Incomplete       bool          `json:"incomplete,omitempty" jsonschema:"the search was stopped before it finished, so this is what it had learned"`
+	StopReason       string        `json:"stop_reason,omitempty"`
 }
 
 const capacityDescription = `Find the highest request rate at which a service still meets a latency target.
@@ -61,7 +63,8 @@ generator_limited true means the failing rate was the generator's fault, not the
 trials and takes minutes: keep trial short for a quick answer and longer for a trustworthy one.
 
 Only loopback targets are allowed unless the operator started the server with -allow; the search never goes
-above the server's rate limit, and a trial is never longer than its duration limit.`
+above the server's rate limit, and a trial is never longer than its duration limit. Warmups, trials and
+confirmations count toward the shared load budget. Budget exhaustion stops the search before the next trial.`
 
 // maxSearch bounds a whole search however many trials it runs.
 const maxSearch = 15 * time.Minute
@@ -107,22 +110,55 @@ func (s *service) findCapacity(ctx context.Context, req *mcp.CallToolRequest, in
 	if opts.Max == 0 {
 		opts.Max = s.policy.MaxRate
 	}
-	trial := max(opts.Trial, 0)
+	trial := opts.Trial
 	if trial == 0 {
 		trial = 10 * time.Second
 	}
-	if err := s.policy.CheckLoad(max(opts.Max, opts.Start), max(trial, opts.Warmup), effectiveWorkers(cfg)); err != nil {
+	warmup := max(opts.Warmup, 0)
+	if opts.Warmup == 0 {
+		warmup = 2 * time.Second
+	}
+	if warmup > s.policy.MaxDuration || trial > s.policy.MaxDuration-warmup {
+		return nil, CapacityResult{}, fmt.Errorf("warmup plus measurement exceeds the server's duration limit (-max-duration)")
+	}
+	if err := s.policy.CheckLoad(max(opts.Max, opts.Start), trial+warmup, effectiveWorkers(cfg)); err != nil {
 		return nil, CapacityResult{}, err
 	}
 
+	// Validate the target before any budget is charged. The search replaces
+	// the placeholder load with its own rates.
+	validation := cfg
+	validation.Rate, validation.Duration = 1, trial
+	if err := validation.Validate(); err != nil {
+		return nil, CapacityResult{}, err
+	}
+	release, err := s.budget.begin()
+	if err != nil {
+		return nil, CapacityResult{}, err
+	}
+	defer release()
+
 	ctx, cancel := context.WithTimeout(ctx, maxSearch)
 	defer cancel()
+	opts.BeforeTrial = func(rate float64, warmup, measure time.Duration) error {
+		stages := pacer.ConstantRate(rate, measure)
+		if warmup > 0 {
+			stages = []pacer.Stage{{Duration: warmup, From: rate, To: rate}, stages[0]}
+		}
+		cost, err := costOfSchedule(ctx, stages, false, 0, requestUnits(cfg), s.policy.MaxTotalRequests)
+		if err != nil {
+			return err
+		}
+		return s.budget.charge(cost)
+	}
 	stop := reportProgress(ctx, req, "searching for capacity", 0)
 	got, err := gmeter.FindCapacity(ctx, cfg, slo, opts)
 	stop()
 	incomplete := false
 	if err != nil {
-		if got == nil || (!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled)) {
+		budgetStopped := errors.Is(err, errLoadBudget)
+		if got == nil || (budgetStopped && len(got.Trials) == 0) ||
+			(!budgetStopped && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled)) {
 			return nil, CapacityResult{}, err
 		}
 		incomplete = true
@@ -130,7 +166,8 @@ func (s *service) findCapacity(ctx context.Context, req *mcp.CallToolRequest, in
 	out := capacityOf(got, in.SLO, opts.Max)
 	out.Incomplete = incomplete
 	if incomplete {
-		out.Summary += " The search was stopped before it finished, so this is only what it had learned."
+		out.StopReason = err.Error()
+		out.Summary += " The search stopped early: " + out.StopReason + "."
 	}
 	return nil, out, nil
 }
@@ -179,6 +216,9 @@ func capacityOf(c *gmeter.Capacity, sloText string, searchMax float64) CapacityR
 func parseSLO(text string, maxErrorRate float64) (gmeter.SLO, error) {
 	if strings.TrimSpace(text) == "" {
 		return gmeter.SLO{}, fmt.Errorf("slo is required, written as quantile=latency, such as p99=50ms")
+	}
+	if !(maxErrorRate >= 0 && maxErrorRate <= 1) {
+		return gmeter.SLO{}, fmt.Errorf("max_error_rate must be a fraction from 0 to 1")
 	}
 	slo, err := gmeter.ParseSLO(text)
 	if err != nil {

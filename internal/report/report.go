@@ -104,18 +104,20 @@ const SchemaVersion = 1
 // RunInfo records what was run. The URL has any password redacted, and request
 // headers are never recorded.
 type RunInfo struct {
-	URL             string  `json:"url"`
-	Method          string  `json:"method"`
-	Workers         int     `json:"workers"`
-	DurationSeconds float64 `json:"duration_seconds"` // how long requests were scheduled for, in total
-	TimeoutSeconds  float64 `json:"timeout_seconds"`
-	SpinSeconds     float64 `json:"spin_seconds"`       // pacing busy-wait window; 0 = plain timer (also what older files imply)
-	Profile         string  `json:"profile"`            // the load profile as stages, e.g. "30s@100,30s@200"; empty in older files
-	Arrivals        string  `json:"arrivals"`           // "even" or "poisson"; empty in older files, which were all even
-	Seed            uint64  `json:"seed"`               // Poisson arrivals only: the seed that reproduces the arrival times
-	StartedAt       string  `json:"started_at"`         // RFC 3339, UTC
-	Protocol        string  `json:"protocol,omitempty"` // "HTTP/2" when asked for with -http2; empty is HTTP/1.1
-	Agents          int     `json:"agents,omitempty"`   // how many gmeter agents shared the load; 0 is this machine alone
+	Incomplete          bool    `json:"incomplete,omitempty"`           // a partial report from an explicitly interrupted run
+	WorkloadFingerprint string  `json:"workload_fingerprint,omitempty"` // keyed identity of the configuration used by MCP runs
+	URL                 string  `json:"url"`
+	Method              string  `json:"method"`
+	Workers             int     `json:"workers"`
+	DurationSeconds     float64 `json:"duration_seconds"` // how long requests were scheduled for, in total
+	TimeoutSeconds      float64 `json:"timeout_seconds"`
+	SpinSeconds         float64 `json:"spin_seconds"`       // pacing busy-wait window; 0 = plain timer (also what older files imply)
+	Profile             string  `json:"profile"`            // the load profile as stages, e.g. "30s@100,30s@200"; empty in older files
+	Arrivals            string  `json:"arrivals"`           // "even" or "poisson"; empty in older files, which were all even
+	Seed                uint64  `json:"seed"`               // Poisson arrivals only: the seed that reproduces the arrival times
+	StartedAt           string  `json:"started_at"`         // RFC 3339, UTC
+	Protocol            string  `json:"protocol,omitempty"` // "HTTP/2" when asked for with -http2; empty is HTTP/1.1
+	Agents              int     `json:"agents,omitempty"`   // how many gmeter agents shared the load; 0 is this machine alone
 
 	// Streaming is "server", "client" or "bidi" for a gRPC streaming run;
 	// empty for a unary call or an HTTP run.
@@ -170,7 +172,8 @@ type Histograms struct {
 type Generator struct {
 	TimerLagP99Ms float64 `json:"timer_lag_p99_ms"`
 	TimerLagMaxMs float64 `json:"timer_lag_max_ms"`
-	Late          uint64  `json:"late_dispatches"` // reached more than 1ms after their due time
+	TimerSamples  uint64  `json:"timer_samples,omitempty"` // wakes timed by the scheduler
+	Late          uint64  `json:"late_dispatches"`         // reached more than 1ms after their due time
 
 	// Limited says Gmeter, not the server, may have set the latencies. Reason
 	// explains the signal that triggered it, and is empty when Limited is false.
@@ -215,11 +218,9 @@ func Summarize(res *runner.Result, targetRPS float64) Summary {
 		Corrected:      digest(res.Corrected),
 		Service:        digest(res.Service),
 		Generator: Generator{
-			TimerLagP99Ms: ms(res.TimerLag.Quantile(0.99)),
-			TimerLagMaxMs: ms(res.TimerLag.Max()),
-			Late:          res.Late,
-			Limited:       limited,
-			Reason:        reason,
+			Late:    res.Late,
+			Limited: limited,
+			Reason:  reason,
 		},
 		Warnings:  []string{},
 		Version:   SchemaVersion,
@@ -232,6 +233,11 @@ func Summarize(res *runner.Result, targetRPS float64) Summary {
 			Service:   res.Service.Dump(),
 		},
 		Journey: journeyOf(res.Journey),
+	}
+	if res.TimerLag != nil {
+		s.Generator.TimerLagP99Ms = ms(res.TimerLag.Quantile(0.99))
+		s.Generator.TimerLagMaxMs = ms(res.TimerLag.Max())
+		s.Generator.TimerSamples = res.TimerLag.Count()
 	}
 	for code, n := range res.Statuses {
 		s.Responses += n

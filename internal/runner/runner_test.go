@@ -508,8 +508,8 @@ func TestARequestIsLateOnlyWhenReachedMoreThanTheToleranceAfterItsDueTime(t *tes
 		{"before it is due", due.Add(-time.Second), false},
 		{"exactly when due", due, false},
 		{"microseconds late", due.Add(3 * time.Microsecond), false},
-		{"exactly the tolerance late", due.Add(lateTolerance), false},
-		{"a nanosecond past the tolerance", due.Add(lateTolerance + time.Nanosecond), true},
+		{"exactly the tolerance late", due.Add(LateDispatchTolerance), false},
+		{"a nanosecond past the tolerance", due.Add(LateDispatchTolerance + time.Nanosecond), true},
 		{"seconds late", due.Add(2 * time.Second), true},
 	} {
 		if got := reachedLate(tc.now, due); got != tc.want {
@@ -540,10 +540,10 @@ func TestMicrosecondLatenessOfPoissonArrivalsIsNotCountedAsLate(t *testing.T) {
 	// 35-85% late, and the bug of counting every request that is already due is
 	// about 16% late. A single long stall piles up overdue requests without moving
 	// the p99.9, so the largest lag is checked as well.
-	if lag := res.TimerLag.Quantile(0.999); lag > lateTolerance {
-		t.Skipf("the machine was too busy to judge: %.1f%% late, but the scheduler's timer lag p99.9 was %v, over the %v tolerance", frac*100, lag, lateTolerance)
+	if lag := res.TimerLag.Quantile(0.999); lag > LateDispatchTolerance {
+		t.Skipf("the machine was too busy to judge: %.1f%% late, but the scheduler's timer lag p99.9 was %v, over the %v tolerance", frac*100, lag, LateDispatchTolerance)
 	}
-	if lag := res.TimerLag.Max(); lag > 10*lateTolerance {
+	if lag := res.TimerLag.Max(); lag > 10*LateDispatchTolerance {
 		t.Skipf("the machine was too busy to judge: %.1f%% late, but the scheduler once woke %v late", frac*100, lag)
 	}
 	t.Fatalf("Late = %d of %d (%.1f%%) on a quiet machine (timer lag p99.9 %v, max %v); requests reached microseconds late must not count",

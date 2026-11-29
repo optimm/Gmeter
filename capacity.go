@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/optimm/Gmeter/internal/find"
+	"github.com/optimm/Gmeter/internal/runner"
 )
 
 // SearchOptions steers [FindCapacity]. Zero values take the defaults, which
@@ -18,6 +19,9 @@ type SearchOptions struct {
 	Tolerance float64       // stop narrowing when the passing and failing rates are within this fraction of the passing one; default 0.05
 	Confirm   int           // how many times to repeat the answer at the end; default 2, negative for none
 	Settle    time.Duration // pause between trials, so one's aftermath does not leak into the next; default none
+	// BeforeTrial can decline a trial before its warmup or measurement sends
+	// load. An error ends the search and returns the trials completed so far.
+	BeforeTrial func(rate float64, warmup, measure time.Duration) error
 }
 
 // CapacityTrial is one run at one rate.
@@ -64,12 +68,24 @@ func FindCapacity(ctx context.Context, cfg Config, slo SLO, opts SearchOptions) 
 	if err != nil {
 		return nil, err
 	}
-	base, closeCalls, err := cfg.runnerConfig(ctx, false)
-	if err != nil {
-		return nil, err
+	var base runner.Config
+	var closeCalls func()
+	open := func() error {
+		var err error
+		base, closeCalls, err = cfg.runnerConfig(ctx, false)
+		base.Phases = false
+		return err
 	}
-	defer closeCalls()
-	base.Phases = false
+	if opts.BeforeTrial == nil {
+		if err := open(); err != nil {
+			return nil, err
+		}
+	}
+	defer func() {
+		if closeCalls != nil {
+			closeCalls()
+		}
+	}()
 	search := find.Config{
 		Start:     cmpOr(opts.Start, 100),
 		Max:       cmpOr(opts.Max, 100000),
@@ -99,6 +115,16 @@ func FindCapacity(ctx context.Context, cfg Config, slo SLO, opts SearchOptions) 
 			case <-time.After(opts.Settle):
 			case <-ctx.Done():
 				return find.Fail, nil, ctx.Err()
+			}
+		}
+		if opts.BeforeTrial != nil {
+			if err := opts.BeforeTrial(rate, warmup, trial); err != nil {
+				return find.Fail, nil, err
+			}
+		}
+		if closeCalls == nil {
+			if err := open(); err != nil {
+				return find.Fail, nil, err
 			}
 		}
 		return find.RunTrial(ctx, base, target, warmup, trial, base.Seed+uint64(trials), rate)

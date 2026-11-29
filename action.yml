@@ -60,6 +60,7 @@ inputs:
 outputs:
   json-path:
     description: Absolute path of the JSON summary written by this step.
+    value: ${{ steps.prepare.outputs.json-path }}
 
 runs:
   using: composite

@@ -70,6 +70,7 @@ Use start_run with a plan ID to return immediately, get_run to check it later, a
 Use explain_run for the recorded evidence and a suggested next step. Supply a baseline if you want it to explain a regression.
 Use capture_regression_baseline on a known-good deployment. On the candidate, use plan_regression to check readiness without sending traffic, then pass the same workload, trial count and explicit batch caps to check_regression. Only a passed outcome clears the regression gate.
 Use get_baseline_reference to look up the baseline promoted by the operator for an environment. For regression planning or checking, you can supply the environment instead of a baseline name.
+Use plan_regression_suite and check_regression_suite for multiple named workloads under one shared suite budget.
 
 Latency is measured from when each request was due, not when it was sent, so a server that stalls cannot hide
 the requests that queued behind the stall (coordinated omission). Read "corrected" latency as what users saw

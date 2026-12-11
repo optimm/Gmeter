@@ -156,40 +156,50 @@ func (s *service) checkRegression(ctx context.Context, req *mcp.CallToolRequest,
 	if err != nil {
 		return nil, RegressionResult{}, err
 	}
-	base, batch := prepared.baseline, prepared.batch
-	out := RegressionResult{
-		Baseline: base.BaselineInfo, Reference: prepared.reference,
-		RequestUnits: batch.cost.requests, LoadSeconds: batch.cost.duration.Seconds(),
-	}
-	if batch.trials > 1 {
-		out.TrialCount = batch.trials
-	}
 	if len(prepared.reasons) > 0 {
+		out := prepared.result()
 		out.Outcome, out.Summary, out.Reasons = "inconclusive", prepared.summary, prepared.reasons
 		return nil, out, nil
 	}
-	compare := in.comparison()
-	compare.Baseline = base.Name
-	runs, err := s.executeRegressionBatch(ctx, req, batch)
+	runs, err := s.executeRegressionBatch(ctx, req, prepared.batch)
 	if len(runs) == 0 && err != nil {
 		return nil, RegressionResult{}, err
 	}
-	if batch.trials > 1 {
+	out, err := prepared.compareRuns(runs, in.comparison())
+	return nil, out, err
+}
+
+func (p preparedRegressionCheck) result() RegressionResult {
+	out := RegressionResult{
+		Baseline: p.baseline.BaselineInfo, Reference: p.reference,
+		RequestUnits: p.batch.cost.requests, LoadSeconds: p.batch.cost.duration.Seconds(),
+	}
+	if p.batch.trials > 1 {
+		out.TrialCount = p.batch.trials
+	}
+	return out
+}
+
+func (p preparedRegressionCheck) compareRuns(runs []regressionRun, compare CompareInput) (RegressionResult, error) {
+	base := p.baseline
+	out := p.result()
+	compare.Baseline = base.Name
+	if p.batch.trials > 1 {
 		err := out.compareTrials(base.reports(), runs, compare)
-		return nil, out, err
+		return out, err
 	}
 	run := runs[0]
 	compare.Candidate = run.RunID
 	c, err := compareReports(base.Summary, run.Summary, compare)
 	if err != nil {
-		return nil, RegressionResult{}, err
+		return RegressionResult{}, err
 	}
 	explanation := run.explanation()
 	explanation.addComparison(c, base.Summary, run.Summary)
 	explanation.diagnose(run.Summary, base.Summary.Generator.Limited)
 	out.Outcome, out.Summary, out.Reasons = c.Outcome, c.Summary, c.Reasons
 	out.RunID, out.Explanation = run.RunID, &explanation
-	return nil, out, nil
+	return out, nil
 }
 
 func (in RegressionInput) comparison() CompareInput {

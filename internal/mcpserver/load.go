@@ -174,6 +174,16 @@ func (s *service) addTools(srv *mcp.Server) {
 		Annotations: &mcp.ToolAnnotations{OpenWorldHint: ptr(true), DestructiveHint: ptr(false)},
 	}, s.checkRegression)
 	mcp.AddTool(srv, &mcp.Tool{
+		Name: "plan_regression_suite", Title: "Preview a suite of regression checks",
+		Description: "Check every workload and the combined suite budget before sending any test traffic. Returns a readiness result for each workload.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(true)},
+	}, s.planRegressionSuite)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "check_regression_suite", Title: "Run a suite of regression checks",
+		Description: "Check named workloads sequentially within one shared request and time budget. Returns per-workload evidence and an overall verdict. Only a passed suite clears the gate.",
+		Annotations: &mcp.ToolAnnotations{OpenWorldHint: ptr(true), DestructiveHint: ptr(false)},
+	}, s.checkRegressionSuite)
+	mcp.AddTool(srv, &mcp.Tool{
 		Name: "capture_regression_baseline", Title: "Capture a known-good regression baseline",
 		Description: "Run the regression workload on a known-good deployment and save a new immutable named baseline when every trial is usable. Uses the same workload, trial count, and full-batch limits as check_regression. Requires -baseline-dir.",
 		Annotations: &mcp.ToolAnnotations{OpenWorldHint: ptr(true), DestructiveHint: ptr(false)},

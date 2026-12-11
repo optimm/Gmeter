@@ -50,9 +50,13 @@ inputs:
     required: false
     default: ""
   regression-config:
-    description: Path to the JSON config for `gmeter regression`, including workload, baseline name, and batch caps.
+    description: Path to the JSON config for a single regression check or a suite.
     required: false
     default: ""
+  regression-suite:
+    description: Set to true when regression-config contains a suite of workloads.
+    required: false
+    default: "false"
   baseline-dir:
     description: Private directory holding the named baseline and its workload key. Required with regression-config.
     required: false
@@ -196,11 +200,20 @@ runs:
         ERROR_THRESHOLD: ${{ inputs.error-threshold }}
         ENDPOINT_THRESHOLD: ${{ inputs.endpoint-threshold }}
         REGRESSION_CONFIG: ${{ inputs.regression-config }}
+        REGRESSION_SUITE: ${{ inputs.regression-suite }}
         BASELINE_DIR: ${{ inputs.baseline-dir }}
         ALLOW: ${{ inputs.allow }}
         SCENARIO_DIR: ${{ inputs.scenario-dir }}
       run: |
         set -euo pipefail
+        if [ "$REGRESSION_SUITE" != true ] && [ "$REGRESSION_SUITE" != false ]; then
+          echo "gmeter action: regression-suite must be true or false" >&2
+          exit 2
+        fi
+        if [ "$REGRESSION_SUITE" = true ] && [ -z "$REGRESSION_CONFIG" ]; then
+          echo "gmeter action: regression-suite requires regression-config" >&2
+          exit 2
+        fi
         if [ -n "$REGRESSION_CONFIG" ]; then
           if [ -z "$BASELINE_DIR" ]; then
             echo "gmeter action: baseline-dir is required with regression-config" >&2
@@ -290,6 +303,7 @@ runs:
       shell: bash
       env:
         REGRESSION_CONFIG: ${{ inputs.regression-config }}
+        REGRESSION_SUITE: ${{ inputs.regression-suite }}
         BASELINE_DIR: ${{ inputs.baseline-dir }}
         ALLOW: ${{ inputs.allow }}
         SCENARIO_DIR: ${{ inputs.scenario-dir }}
@@ -297,6 +311,7 @@ runs:
       run: |
         set -euo pipefail
         flags=(-config "$REGRESSION_CONFIG" -baseline-dir "$BASELINE_DIR" -json "$OUTPUT")
+        [ "$REGRESSION_SUITE" = false ] || flags+=(-suite)
         [ -z "$ALLOW" ] || flags+=(-allow "$ALLOW")
         [ -z "$SCENARIO_DIR" ] || flags+=(-scenario-dir "$SCENARIO_DIR")
 
@@ -332,13 +347,15 @@ runs:
         SLO: ${{ inputs.slo }}
         BASELINE: ${{ inputs.baseline }}
         REGRESSION_CONFIG: ${{ inputs.regression-config }}
+        REGRESSION_SUITE: ${{ inputs.regression-suite }}
         REGRESSION_OUTCOME: ${{ steps.regression.outputs.outcome }}
         REGRESSION_REPORT: ${{ steps.regression.outputs.report-written }}
       run: |
         set -euo pipefail
         [ -n "${GITHUB_STEP_SUMMARY:-}" ] || exit 0
 
-        if [ -n "$REGRESSION_CONFIG" ]; then mode="regression gate"
+        if [ "$REGRESSION_SUITE" = true ]; then mode="regression suite"
+        elif [ -n "$REGRESSION_CONFIG" ]; then mode="regression gate"
         elif [ -n "$SLO" ]; then mode="SLO gate"
         elif [ -n "$BASELINE" ]; then mode="diff gate"
         else mode="report"; fi

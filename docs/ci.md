@@ -35,6 +35,7 @@ Regression gate mode reads the URL, workload, trial count, and thresholds from i
 | `error-threshold` | empty | Percentage points by which the error rate may rise before it fails. |
 | `endpoint-threshold` | empty | Percent by which a replay endpoint's p99 may rise before it fails; needs replay runs with an endpoint breakdown. |
 | `regression-config` | empty | Path to the [regression JSON config](mcp.md#reusing-a-regression-check). Selects regression gate mode. |
+| `regression-suite` | `false` | Set to `true` when `regression-config` is a suite. |
 | `baseline-dir` | empty | Private directory containing the named baseline and its `.workload-key`. Required in regression gate mode. |
 | `allow` | empty | Comma-separated list of approved hosts or ranges outside loopback for regression gate mode. |
 | `scenario-dir` | empty | Directory of named journey scenarios referenced by the regression config. |
@@ -208,3 +209,66 @@ In the candidate's regression JSON, replace `"baseline": "staging-release-1"` wi
 Use that config for the CLI or the GitHub Action. It resolves the current reference and includes the baseline and
 source commit in the verdict. Keep the full private baseline directory, including its `.refs` directory and
 `.workload-key`, available to the candidate job.
+
+### Gate a workload suite
+
+A suite runs one to ten named workloads in order. Capture each baseline on the known-good deployment
+using that workload's individual `check` config. Keep the same workload settings when checking the candidate.
+The suite caps cover every workload and all of its trials. For example, save this as `ci/suite.json`:
+
+```json
+{
+  "max_request_units": 80,
+  "max_load_duration": "8s",
+  "checks": [
+    {
+      "name": "search",
+      "check": {
+        "baseline": "search-release-1",
+        "workload": {"url": "https://staging.example.com/search", "rate": 10, "duration": "2s", "workers": 2},
+        "trials": 2,
+        "max_request_units": 40,
+        "max_load_duration": "4s",
+        "error_threshold_points": 0
+      }
+    },
+    {
+      "name": "checkout",
+      "check": {
+        "baseline": "checkout-release-1",
+        "workload": {"url": "https://staging.example.com/checkout", "rate": 10, "duration": "2s", "workers": 2},
+        "trials": 2,
+        "max_request_units": 40,
+        "max_load_duration": "4s",
+        "error_threshold_points": 0
+      }
+    }
+  ]
+}
+```
+
+Preview the entire suite locally with no test traffic:
+
+```sh
+gmeter regression -suite -preflight -config ci/suite.json -baseline-dir "$GMETER_BASELINES" \
+  -allow staging.example.com
+```
+
+To run locally, omit `-preflight`. To run the same suite in a pull request job after deploying the candidate:
+
+```yaml
+- name: Run the performance suite
+  uses: optimm/Gmeter@vX.Y.Z # a tag that includes workload suites
+  with:
+    regression-config: ci/suite.json
+    regression-suite: "true"
+    baseline-dir: ${{ runner.temp }}/gmeter-baselines
+    allow: staging.example.com
+    output: suite-verdict.json
+    artifact-name: gmeter-suite
+```
+
+The JSON verdict includes the overall outcome and each workload's result. The gate passes when all
+workloads pass. Any confirmed regression makes the suite regress. Preflight blockers or unresolved
+workloads yield an inconclusive result if there is no confirmed regression. A blocked preflight stops
+the entire suite before sending any requests.

@@ -54,12 +54,7 @@ func (s *service) planRegression(ctx context.Context, _ *mcp.CallToolRequest, in
 		out.LoadSeconds = ptr(prepared.batch.cost.duration.Seconds())
 	}
 	if err != nil {
-		reason := err.Error()
-		// Workload validators can quote the input URL, which may carry secrets.
-		if in.Workload.URL != "" {
-			reason = strings.ReplaceAll(reason, strconv.Quote(in.Workload.URL), "the target URL")
-		}
-		out.Reasons = append(out.Reasons, reason)
+		out.Reasons = append(out.Reasons, regressionReason(err, in.Workload.URL))
 	}
 	out.Reasons = append(out.Reasons, prepared.reasons...)
 	if costErr != nil {
@@ -77,6 +72,14 @@ func (s *service) planRegression(ctx context.Context, _ *mcp.CallToolRequest, in
 		}
 	}
 	return nil, out, nil
+}
+
+func regressionReason(err error, target string) string {
+	// Workload validators can quote the input URL, which may carry secrets.
+	if target == "" {
+		return err.Error()
+	}
+	return strings.ReplaceAll(err.Error(), strconv.Quote(target), "the target URL")
 }
 
 type preparedRegressionCheck struct {

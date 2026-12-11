@@ -76,20 +76,34 @@ func (s *service) executeRegressionBatch(ctx context.Context, req *mcp.CallToolR
 	if err := s.policy.CheckTarget(ctx, batch.load.cfg.URL); err != nil {
 		return nil, err
 	}
-	release, err := s.budget.begin()
+	release, err := s.admitRegression(ctx, batch.cost)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := s.budget.charge(batch.cost); err != nil {
-		return nil, err
-	}
 	stop := reportProgress(ctx, req, "regression trials", batch.cost.duration)
 	defer stop()
+	return s.runRegressionTrials(ctx, batch)
+}
 
+func (s *service) admitRegression(ctx context.Context, cost loadCost) (func(), error) {
+	release, err := s.budget.begin()
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, err
+	}
+	if err := s.budget.charge(cost); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+// runRegressionTrials runs an admitted batch whose target has just been checked.
+func (s *service) runRegressionTrials(ctx context.Context, batch regressionBatch) ([]regressionRun, error) {
 	runs := make([]regressionRun, 0, batch.trials)
 	for i := range batch.trials {
 		if err := ctx.Err(); err != nil {

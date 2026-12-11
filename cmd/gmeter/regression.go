@@ -20,7 +20,8 @@ func runRegression(ctx context.Context, args []string, stdout, stderr io.Writer)
 	addLoadPolicyFlags(fs, &opts.Policy)
 	fs.StringVar(&opts.BaselineDir, "baseline-dir", "", "private directory for saved baselines and their workload key (required)")
 	fs.StringVar(&opts.ScenarioDir, "scenario-dir", "", "directory of named journey scenarios")
-	configPath := fs.String("config", "", "file containing the check_regression JSON arguments (required)")
+	configPath := fs.String("config", "", "file containing a regression check or suite JSON config (required)")
+	suiteMode := fs.Bool("suite", false, "use a config with multiple named workloads")
 	capture := fs.Bool("capture-baseline", false, "capture a new named baseline on a known-good deployment")
 	preflight := fs.Bool("preflight", false, "check regression readiness without sending test traffic")
 	jsonPath := fs.String("json", "-", "where to write the JSON result (outside -baseline-dir, or - for stdout)")
@@ -43,6 +44,10 @@ func runRegression(ctx context.Context, args []string, stdout, stderr io.Writer)
 		fmt.Fprintln(stderr, "gmeter regression: use either -capture-baseline or -preflight")
 		return 2
 	}
+	if *capture && *suiteMode {
+		fmt.Fprintln(stderr, "gmeter regression: capture each suite baseline using its individual check config")
+		return 2
+	}
 	if err := opts.Policy.Validate(); err != nil {
 		fmt.Fprintf(stderr, "gmeter regression: %v\n", err)
 		return 2
@@ -51,8 +56,13 @@ func runRegression(ctx context.Context, args []string, stdout, stderr io.Writer)
 	if outputPath == "-" {
 		outputPath = ""
 	}
-	in, err := loadRegressionConfig(*configPath, outputPath)
-	if err != nil {
+	var in mcpserver.RegressionInput
+	var suite mcpserver.RegressionSuiteInput
+	config := any(&in)
+	if *suiteMode {
+		config = &suite
+	}
+	if err := loadRegressionConfig(*configPath, outputPath, config); err != nil {
 		fmt.Fprintf(stderr, "gmeter regression: read config %q: %v\n", *configPath, err)
 		return 2
 	}
@@ -62,7 +72,14 @@ func runRegression(ctx context.Context, args []string, stdout, stderr io.Writer)
 	}
 	var result any
 	var outcome string
+	var err error
 	switch {
+	case *suiteMode && *preflight:
+		out, planErr := mcpserver.PlanRegressionSuite(ctx, opts, suite)
+		result, outcome, err = out, out.Outcome, planErr
+	case *suiteMode:
+		out, checkErr := mcpserver.RunRegressionSuite(ctx, opts, suite)
+		result, outcome, err = out, out.Outcome, checkErr
 	case *preflight:
 		out, planErr := mcpserver.PlanRegression(ctx, opts, in)
 		result, err = out, planErr
@@ -147,34 +164,33 @@ func writeRegressionResult(path string, stdout io.Writer, result any) error {
 	return os.Rename(temp.Name(), path)
 }
 
-func loadRegressionConfig(path, outputPath string) (mcpserver.RegressionInput, error) {
-	var in mcpserver.RegressionInput
+func loadRegressionConfig(path, outputPath string, in any) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return in, err
+		return err
 	}
 	defer f.Close()
 	if outputPath != "" {
 		input, err := f.Stat()
 		if err != nil {
-			return in, err
+			return err
 		}
 		output, err := os.Stat(outputPath)
 		switch {
 		case err == nil && os.SameFile(input, output):
-			return in, fmt.Errorf("-json must differ from -config")
+			return fmt.Errorf("-json must differ from -config")
 		case err != nil && !errors.Is(err, os.ErrNotExist):
-			return in, err
+			return err
 		}
 	}
 	decoder := json.NewDecoder(f)
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&in); err != nil {
-		return in, err
+	if err := decoder.Decode(in); err != nil {
+		return err
 	}
 	var extra json.RawMessage
 	if err := decoder.Decode(&extra); err != io.EOF {
-		return in, fmt.Errorf("expected exactly one JSON value")
+		return fmt.Errorf("expected exactly one JSON value")
 	}
-	return in, nil
+	return nil
 }

@@ -45,6 +45,8 @@ container "loopback" is the container, not your machine, so to reach a service o
 | `capture_regression_baseline` | Runs a reusable workload within explicit traffic caps and saves the usable trials under one name. |
 | `plan_regression` | Checks the saved baseline, workload, trial count, target policy, and full batch budget without sending test traffic. |
 | `check_regression` | Runs the same workload against a named baseline and returns one regression verdict with evidence from each trial. |
+| `plan_regression_suite` | Checks readiness for all workloads in a suite and previews their combined cost. |
+| `check_regression_suite` | Runs a suite sequentially under one budget and reports both the overall verdict and each workload's result. |
 | `compare_runs` | Compares matching workloads and returns `passed`, `regressed`, or `inconclusive` for corrected p99 and an optional error rate threshold. |
 | `save_baseline` | Saves a run under a stable name for comparisons across server restarts. |
 | `list_baselines` | Lists the saved baseline names with their source run IDs or trial counts. |
@@ -125,6 +127,17 @@ For `plan_regression` and `check_regression`, replace the `baseline` field with 
 Gmeter resolves that environment at the start of each call. The response records the resolved baseline,
 the commit supplied during promotion, and when it was promoted in `baseline_reference`. To compare with
 a fixed baseline across calls, pass its name directly. [Promotion command](ci.md#promote-a-known-good-baseline)
+
+### Running a workload suite
+
+Pass the same [suite config](ci.md#gate-a-workload-suite) to `plan_regression_suite` and
+`check_regression_suite`. Name each workload and give its `check` the same arguments as
+`check_regression`. Each check has its own baseline, trial count, and thresholds.
+
+Preview returns `ready` or `blocked` without sending traffic or reserving budget. A run starts only when
+every workload passes preflight and the whole suite fits both its own caps and the server's shared budget.
+Gmeter reserves the combined budget up front and runs workloads in config order. Every workload must pass
+for the suite to pass. A confirmed regression fails the suite. Other unresolved results make it inconclusive.
 
 ### Running in the background
 

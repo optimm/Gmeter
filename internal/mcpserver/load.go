@@ -170,7 +170,7 @@ func (s *service) addTools(srv *mcp.Server) {
 	}, s.planRegression)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "check_regression", Title: "Run a bounded regression check",
-		Description: "Run a workload against a named saved baseline and return a regression verdict with evidence. Match the baseline's trial count. For repeated trials, all comparisons must agree. Explicit request and scheduled duration caps apply to the full batch.",
+		Description: "Run a workload against a named baseline or the baseline promoted for an environment. Match the baseline's trial count. Explicit request and scheduled duration caps apply to the full batch.",
 		Annotations: &mcp.ToolAnnotations{OpenWorldHint: ptr(true), DestructiveHint: ptr(false)},
 	}, s.checkRegression)
 	mcp.AddTool(srv, &mcp.Tool{
@@ -208,6 +208,12 @@ func (s *service) addTools(srv *mcp.Server) {
 		Description: saveBaselineDescription,
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: ptr(false)},
 	}, s.saveBaseline)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "get_baseline_reference",
+		Title:       "Read an environment's promoted baseline",
+		Description: "Read the saved baseline name, operator-supplied Git commit, and promotion time for an environment. Sends no test traffic.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, s.getBaselineReference)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_baselines",
 		Title:       "List saved baselines",

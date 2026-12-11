@@ -295,10 +295,26 @@ func TestRegressionCommandChecksRepeatedBaseline(t *testing.T) {
 		capture.Baseline.TrialCount != 2 || len(capture.Trials) != 2 || hits.Load() != 4 {
 		t.Fatalf("want two captured trials, got exit %d and %+v (stderr %s)", code, capture, stderr)
 	}
+	commit := strings.Repeat("a", 40)
+	var ref mcpserver.BaselineReference
+	code, stderr = invoke([]string{"baseline", "promote", "-baseline-dir", filepath.Join(dir, "baselines"),
+		"-environment", "staging", "-baseline", "release-1", "-commit", commit}, &ref)
+	if code != 0 || ref.Baseline != "release-1" || ref.Commit != commit {
+		t.Fatalf("want the promoted baseline, got exit %d and %+v (stderr %s)", code, ref, stderr)
+	}
+	code, stderr = invoke([]string{"baseline", "show", "-baseline-dir", filepath.Join(dir, "baselines"),
+		"-environment", "staging"}, &ref)
+	if code != 0 || ref.Environment != "staging" || ref.Commit != commit {
+		t.Fatalf("want the saved reference, got exit %d and %+v (stderr %s)", code, ref, stderr)
+	}
+	config = bytes.Replace(config, []byte(`"baseline":"release-1"`), []byte(`"environment":"staging"`), 1)
+	if err := os.WriteFile(configPath, config, 0600); err != nil {
+		t.Fatal(err)
+	}
 	var plan mcpserver.RegressionPlanResult
 	code, stderr = invoke(append(args, "-preflight"), &plan)
 	if code != 0 || !plan.Ready || plan.TrialCount != 2 || plan.RequestUnits == nil || *plan.RequestUnits != 4 ||
-		plan.LoadSeconds == nil || *plan.LoadSeconds != 0.4 || hits.Load() != 4 {
+		plan.LoadSeconds == nil || *plan.LoadSeconds != 0.4 || hits.Load() != 4 || plan.Reference == nil || *plan.Reference != ref {
 		t.Fatalf("want ready preview without traffic, got exit %d and %+v (stderr %s)", code, plan, stderr)
 	}
 	plan = mcpserver.RegressionPlanResult{}
@@ -312,7 +328,7 @@ func TestRegressionCommandChecksRepeatedBaseline(t *testing.T) {
 	code, stderr = invoke(args, &got)
 	checkGenerator(got.Trials)
 	if code != 3 || got.Outcome != "inconclusive" || len(got.Trials) != 2 || hits.Load() != 8 ||
-		got.Trials[0].Outcome != "passed" || got.Trials[1].Outcome != "regressed" {
+		got.Trials[0].Outcome != "passed" || got.Trials[1].Outcome != "regressed" || got.Reference == nil || *got.Reference != ref {
 		t.Fatalf("want inconclusive with two distinct trial verdicts, got exit %d and %+v (stderr %s)", code, got, stderr)
 	}
 }

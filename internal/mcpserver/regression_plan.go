@@ -13,15 +13,17 @@ import (
 )
 
 type RegressionPlanResult struct {
-	Ready        bool          `json:"ready" jsonschema:"true if the configured check can start within the current policy and budget"`
-	Summary      string        `json:"summary"`
-	Reasons      []string      `json:"reasons"`
-	BaselineName string        `json:"baseline_name"`
-	Baseline     *BaselineInfo `json:"baseline,omitempty"`
-	TrialCount   int           `json:"trial_count"`
-	RequestUnits *int64        `json:"request_units,omitempty" jsonschema:"scheduled request units for the entire batch, when estimated"`
-	LoadSeconds  *float64      `json:"load_seconds,omitempty" jsonschema:"scheduled load duration for the entire batch before drain, when estimated"`
-	Budget       BudgetStatus  `json:"budget"`
+	Ready        bool               `json:"ready" jsonschema:"true if the configured check can start within the current policy and budget"`
+	Summary      string             `json:"summary"`
+	Reasons      []string           `json:"reasons"`
+	BaselineName string             `json:"baseline_name"`
+	Baseline     *BaselineInfo      `json:"baseline,omitempty"`
+	Environment  string             `json:"environment,omitempty"`
+	Reference    *BaselineReference `json:"baseline_reference,omitempty"`
+	TrialCount   int                `json:"trial_count"`
+	RequestUnits *int64             `json:"request_units,omitempty" jsonschema:"scheduled request units for the entire batch, when estimated"`
+	LoadSeconds  *float64           `json:"load_seconds,omitempty" jsonschema:"scheduled load duration for the entire batch before drain, when estimated"`
+	Budget       BudgetStatus       `json:"budget"`
 }
 
 // PlanRegression checks the same configuration as RunRegression without
@@ -39,6 +41,10 @@ func (s *service) planRegression(ctx context.Context, _ *mcp.CallToolRequest, in
 	budget, costErr, slotErr := s.budget.preview(prepared.batch.cost)
 	out := RegressionPlanResult{
 		BaselineName: in.Baseline, TrialCount: max(1, in.Trials), Budget: budget, Reasons: []string{},
+		Environment: in.Environment, Reference: prepared.reference,
+	}
+	if prepared.reference != nil {
+		out.BaselineName = prepared.reference.Baseline
 	}
 	if prepared.baseline.Name != "" {
 		out.Baseline = &prepared.baseline.BaselineInfo
@@ -74,10 +80,11 @@ func (s *service) planRegression(ctx context.Context, _ *mcp.CallToolRequest, in
 }
 
 type preparedRegressionCheck struct {
-	baseline savedBaseline
-	batch    regressionBatch
-	summary  string
-	reasons  []string
+	baseline  savedBaseline
+	reference *BaselineReference
+	batch     regressionBatch
+	summary   string
+	reasons   []string
 }
 
 // prepareRegressionCheck shares setup and baseline validation with execution.
@@ -91,12 +98,23 @@ func (s *service) prepareRegressionCheck(ctx context.Context, in RegressionInput
 	if s.baselines.dir == "" {
 		return prepared, fmt.Errorf("durable baselines are disabled; start Gmeter with -baseline-dir DIR")
 	}
-	base, ok, err := s.baselines.get(in.Baseline)
+	if (in.Baseline == "") == (in.Environment == "") {
+		return prepared, fmt.Errorf("provide exactly one of baseline or environment")
+	}
+	name := in.Baseline
+	if in.Environment != "" {
+		ref, err := s.baselines.readReference(in.Environment)
+		if err != nil {
+			return prepared, err
+		}
+		prepared.reference, name = &ref, ref.Baseline
+	}
+	base, ok, err := s.baselines.get(name)
 	if err != nil {
 		return prepared, err
 	}
 	if !ok {
-		return prepared, fmt.Errorf("no saved baseline %q", in.Baseline)
+		return prepared, fmt.Errorf("no saved baseline %q", name)
 	}
 	prepared.baseline = base
 	prepared.batch, err = s.prepareRegressionBatch(ctx, in, maxDuration)

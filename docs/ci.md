@@ -189,3 +189,22 @@ Capture returns `outcome: "captured"` with the new baseline's identity or `outco
 it was rejected. Repeated checks include evidence for each trial and its comparison against each baseline trial.
 Single-trial results include measured evidence and a suggested next step.
 Command errors are reported on stderr. If writing the capture result fails, the baseline may already have been saved.
+
+### Promote a known-good baseline
+
+After capturing a baseline on a known-good deployment, record it as the reference for an environment:
+
+```sh
+gmeter baseline promote -baseline-dir "$GMETER_BASELINES" \
+  -environment staging -baseline staging-release-1 -commit "$KNOWN_GOOD_SHA"
+gmeter baseline show -baseline-dir "$GMETER_BASELINES" -environment staging
+```
+
+Set `KNOWN_GOOD_SHA` to the full commit ID of the deployment that produced the baseline. Promotion updates the
+environment's reference and preserves the saved baselines. Gmeter requires usable trials and records the source
+commit you supply.
+
+In the candidate's regression JSON, replace `"baseline": "staging-release-1"` with `"environment": "staging"`.
+Use that config for the CLI or the GitHub Action. It resolves the current reference and includes the baseline and
+source commit in the verdict. Keep the full private baseline directory, including its `.refs` directory and
+`.workload-key`, available to the candidate job.

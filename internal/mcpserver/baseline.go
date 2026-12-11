@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -94,24 +95,29 @@ func newBaselineStore(dir string) *baselineStore {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
 			continue
 		}
-		path := filepath.Join(dir, entry.Name())
-		data, err := os.ReadFile(path)
+		item, err := readSavedBaseline(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			s.err = fmt.Errorf("read saved baseline %q: %w", path, err)
-			return s
-		}
-		var item savedBaseline
-		if err := json.Unmarshal(data, &item); err != nil {
-			s.err = fmt.Errorf("decode saved baseline %q: %w", path, err)
-			return s
-		}
-		if !baselineNamePattern.MatchString(item.Name) || entry.Name() != baselineFilename(item.Name) || !item.valid() {
-			s.err = fmt.Errorf("invalid saved baseline %q", path)
+			s.err = err
 			return s
 		}
 		s.all[item.Name] = item
 	}
 	return s
+}
+
+func readSavedBaseline(path string) (savedBaseline, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return savedBaseline{}, fmt.Errorf("read saved baseline %q: %w", path, err)
+	}
+	var item savedBaseline
+	if err := json.Unmarshal(data, &item); err != nil {
+		return savedBaseline{}, fmt.Errorf("decode saved baseline %q: %w", path, err)
+	}
+	if !baselineNamePattern.MatchString(item.Name) || filepath.Base(path) != baselineFilename(item.Name) || !item.valid() {
+		return savedBaseline{}, fmt.Errorf("invalid saved baseline %q", path)
+	}
+	return item, nil
 }
 
 func baselineFilename(name string) string {
@@ -146,7 +152,19 @@ func (s *baselineStore) get(name string) (savedBaseline, bool, error) {
 		return savedBaseline{}, false, nil
 	}
 	b, ok := s.all[name]
-	return b, ok, nil
+	if ok || !baselineNamePattern.MatchString(name) {
+		return b, ok, nil
+	}
+	// A separate CLI process may have captured the baseline since startup.
+	b, err := readSavedBaseline(filepath.Join(s.dir, baselineFilename(name)))
+	if errors.Is(err, os.ErrNotExist) {
+		return savedBaseline{}, false, nil
+	}
+	if err != nil {
+		return savedBaseline{}, false, err
+	}
+	s.all[name] = b
+	return b, true, nil
 }
 
 func (s *baselineStore) save(name, runID string, summary report.Summary) (BaselineInfo, error) {
@@ -212,6 +230,10 @@ func (s *baselineStore) validateNewName(name string) error {
 // publishPrivateFile publishes a complete owner-only file without replacing
 // a file another process has already written.
 func publishPrivateFile(dir, path string, data []byte) error {
+	return writePrivateFile(dir, path, data, os.Link)
+}
+
+func writePrivateFile(dir, path string, data []byte, publish func(string, string) error) error {
 	temp, err := os.CreateTemp(dir, ".gmeter-*.tmp")
 	if err != nil {
 		return err
@@ -227,7 +249,7 @@ func publishPrivateFile(dir, path string, data []byte) error {
 	if err := temp.Close(); err != nil {
 		return err
 	}
-	return os.Link(temp.Name(), path)
+	return publish(temp.Name(), path)
 }
 func (s *baselineStore) available() error {
 	if s.err != nil {

@@ -2,7 +2,10 @@ package mcpserver
 
 import (
 	"context"
+	"net/http"
 	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,5 +75,68 @@ func TestBaselineNameCannotEscapeItsDirectory(t *testing.T) {
 	store := newBaselineStore(t.TempDir())
 	if _, err := store.save("../outside", "run-1234", report.Summary{}); err == nil {
 		t.Fatal("invalid baseline name was accepted")
+	}
+}
+
+func TestPromotedBaselineIsVisibleToAnExistingMCPServer(t *testing.T) {
+	var hits atomic.Int32
+	url := target(t, func(http.ResponseWriter, *http.Request) { hits.Add(1) })
+	ctx := context.Background()
+	opts := Options{BaselineDir: t.TempDir()}
+	client := connect(t, opts)
+	other := newService(opts)
+	workload := LoadTestInput{TargetInput: TargetInput{URL: url, Workers: 1}, Rate: 10, Duration: "200ms"}
+	load, err := other.prepareLoad(ctx, workload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := baselineSummary(10 * time.Millisecond)
+	summary.Run.WorkloadFingerprint = load.fingerprint
+	if _, err := other.baselines.save("release-1", "run-1", summary); err != nil {
+		t.Fatal(err)
+	}
+	promotion := BaselinePromotionInput{Environment: "staging", Baseline: "release-1", Commit: strings.Repeat("a", 40)}
+	if _, err := PromoteBaseline(ctx, opts.BaselineDir, promotion); err != nil {
+		t.Fatal(err)
+	}
+
+	checkReference := func(want BaselinePromotionInput) {
+		t.Helper()
+		var ref BaselineReference
+		if err := call(t, client, "get_baseline_reference", BaselineReferenceInput{Environment: want.Environment}, &ref); err != "" ||
+			ref.Baseline != want.Baseline || ref.Commit != want.Commit || ref.PromotedAt.IsZero() {
+			t.Fatalf("want %s at %s, got %+v, %s", want.Baseline, want.Commit, ref, err)
+		}
+		in := RegressionInput{Environment: want.Environment, Workload: workload, MaxRequestUnits: 2, MaxLoadDuration: "200ms"}
+		var plan RegressionPlanResult
+		if err := call(t, client, "plan_regression", in, &plan); err != "" || !plan.Ready ||
+			plan.BaselineName != want.Baseline || plan.Reference == nil || *plan.Reference != ref || hits.Load() != 0 {
+			t.Fatalf("want readiness with the resolved baseline and zero traffic, got %+v, %s", plan, err)
+		}
+	}
+	checkReference(promotion)
+
+	bad := summary
+	bad.BadStatus = 1
+	if _, err := other.baselines.save("failed", "run-bad", bad); err != nil {
+		t.Fatal(err)
+	}
+	rejected := promotion
+	rejected.Baseline = "failed"
+	if _, err := PromoteBaseline(ctx, opts.BaselineDir, rejected); err == nil || !strings.Contains(err.Error(), "ineligible") {
+		t.Fatalf("want a failed promotion, got %v", err)
+	}
+	checkReference(promotion)
+
+	if _, err := other.baselines.save("release-2", "run-2", summary); err != nil {
+		t.Fatal(err)
+	}
+	promotion.Baseline, promotion.Commit = "release-2", strings.Repeat("b", 40)
+	if _, err := PromoteBaseline(ctx, opts.BaselineDir, promotion); err != nil {
+		t.Fatal(err)
+	}
+	checkReference(promotion)
+	if _, ok, err := newBaselineStore(opts.BaselineDir).get("release-1"); err != nil || !ok {
+		t.Fatalf("the prior baseline should remain available: %v", err)
 	}
 }

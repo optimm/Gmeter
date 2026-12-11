@@ -12,7 +12,8 @@ import (
 
 type RegressionInput struct {
 	Workload             LoadTestInput `json:"workload" jsonschema:"the same workload settings used to capture the baseline"`
-	Baseline             string        `json:"baseline" jsonschema:"the durable baseline name saved by MCP or the CLI"`
+	Baseline             string        `json:"baseline,omitempty" jsonschema:"saved baseline name; required for capture, or use environment when checking"`
+	Environment          string        `json:"environment,omitempty" jsonschema:"use the baseline promoted for this environment instead of a named baseline"`
 	Trials               int           `json:"trials,omitempty" jsonschema:"number of sequential trials, up to 10; zero defaults to one; match capture and check"`
 	MaxRequestUnits      int64         `json:"max_request_units" jsonschema:"maximum scheduled request units for all trials combined"`
 	MaxLoadDuration      string        `json:"max_load_duration" jsonschema:"maximum scheduled load time for all trials combined, such as 10s"`
@@ -25,6 +26,7 @@ type RegressionResult struct {
 	Summary      string                  `json:"summary"`
 	Reasons      []string                `json:"reasons"`
 	Baseline     BaselineInfo            `json:"baseline"`
+	Reference    *BaselineReference      `json:"baseline_reference,omitempty"`
 	RequestUnits int64                   `json:"request_units" jsonschema:"scheduled request units for the full batch"`
 	LoadSeconds  float64                 `json:"load_seconds" jsonschema:"scheduled load duration for the full batch before drain"`
 	RunID        string                  `json:"run_id,omitempty"`
@@ -61,6 +63,9 @@ func CaptureRegressionBaseline(ctx context.Context, opts Options, in RegressionI
 }
 
 func (s *service) captureRegressionBaseline(ctx context.Context, req *mcp.CallToolRequest, in RegressionInput) (*mcp.CallToolResult, BaselineCaptureResult, error) {
+	if in.Environment != "" {
+		return nil, BaselineCaptureResult{}, fmt.Errorf("capture requires a baseline name. Use environment when checking a promoted baseline")
+	}
 	maxDuration, err := in.validate()
 	if err != nil {
 		return nil, BaselineCaptureResult{}, err
@@ -153,7 +158,8 @@ func (s *service) checkRegression(ctx context.Context, req *mcp.CallToolRequest,
 	}
 	base, batch := prepared.baseline, prepared.batch
 	out := RegressionResult{
-		Baseline: base.BaselineInfo, RequestUnits: batch.cost.requests, LoadSeconds: batch.cost.duration.Seconds(),
+		Baseline: base.BaselineInfo, Reference: prepared.reference,
+		RequestUnits: batch.cost.requests, LoadSeconds: batch.cost.duration.Seconds(),
 	}
 	if batch.trials > 1 {
 		out.TrialCount = batch.trials
@@ -163,6 +169,7 @@ func (s *service) checkRegression(ctx context.Context, req *mcp.CallToolRequest,
 		return nil, out, nil
 	}
 	compare := in.comparison()
+	compare.Baseline = base.Name
 	runs, err := s.executeRegressionBatch(ctx, req, batch)
 	if len(runs) == 0 && err != nil {
 		return nil, RegressionResult{}, err

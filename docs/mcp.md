@@ -48,6 +48,7 @@ container "loopback" is the container, not your machine, so to reach a service o
 | `compare_runs` | Compares matching workloads and returns `passed`, `regressed`, or `inconclusive` for corrected p99 and an optional error rate threshold. |
 | `save_baseline` | Saves a run under a stable name for comparisons across server restarts. |
 | `list_baselines` | Lists the saved baseline names with their source run IDs or trial counts. |
+| `get_baseline_reference` | Reads the baseline name, source commit, and promotion time for an environment. |
 
 A run's full report, with its latency histograms, can be read as the resource `gmeter://runs/{run_id}`. Start Gmeter
 with `-run-dir DIR` to retain background reports across restarts, and `-baseline-dir DIR` to enable durable baselines. An agent can save
@@ -114,6 +115,16 @@ and failures before any report is available.
 
 CI can capture a named baseline and check a candidate using the same JSON payload with
 [`gmeter regression`](ci.md#run-the-agents-regression-check-in-ci).
+
+### Using a promoted baseline
+
+Use `gmeter baseline promote` to mark a saved known-good baseline as the reference for an environment.
+An agent can look it up with `get_baseline_reference`, using `{"environment": "staging"}`.
+
+For `plan_regression` and `check_regression`, replace the `baseline` field with `"environment": "staging"`.
+Gmeter resolves that environment at the start of each call. The response records the resolved baseline,
+the commit supplied during promotion, and when it was promoted in `baseline_reference`. To compare with
+a fixed baseline across calls, pass its name directly. [Promotion command](ci.md#promote-a-known-good-baseline)
 
 ### Running in the background
 

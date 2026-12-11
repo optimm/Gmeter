@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"math"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -93,5 +94,143 @@ func TestCheckRegressionReusesBaselineAndEnforcesBudgets(t *testing.T) {
 	}
 	if got, err := check(gate); !strings.Contains(err, "shared load budget exhausted") || got.RunID != "" || hits.Load() != after {
 		t.Fatalf("shared budget must refuse before sending traffic, got %+v, %s", got, err)
+	}
+}
+
+func TestRegressionTrialsShareBudgetAndKeepMixedVerdicts(t *testing.T) {
+	var hits, lastSuccess atomic.Int64
+	url := target(t, func(w http.ResponseWriter, _ *http.Request) {
+		n := hits.Add(1)
+		time.Sleep(10 * time.Millisecond)
+		if n > lastSuccess.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	})
+	opts := Options{BaselineDir: t.TempDir(), Policy: Policy{
+		MaxTotalRequests: 6, MaxTotalDuration: 600 * time.Millisecond,
+	}}
+	in := RegressionInput{
+		Baseline: "release-1", Trials: 3, MaxRequestUnits: 6, MaxLoadDuration: "600ms",
+		ThresholdPct: 1000, ErrorThresholdPoints: ptr(0.0),
+		Workload: LoadTestInput{TargetInput: TargetInput{URL: url, Workers: 2}, Rate: 10, Duration: "200ms"},
+	}
+	capture := connect(t, opts)
+	lastSuccess.Store(2)
+	var rejected BaselineCaptureResult
+	if err := call(t, capture, "capture_regression_baseline", in, &rejected); err != "" {
+		t.Fatal(err)
+	}
+	if rejected.Outcome != "inconclusive" || rejected.Baseline != nil || len(rejected.Trials) != 3 || hits.Load() != 6 {
+		t.Fatalf("want invalid batch with three reports, got %+v and %d hits", rejected, hits.Load())
+	}
+	var list BaselineList
+	if err := call(t, capture, "list_baselines", struct{}{}, &list); err != "" || len(list.Baselines) != 0 {
+		t.Fatalf("invalid capture saved a baseline: %+v, %s", list, err)
+	}
+	if err := capture.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	lastSuccess.Store(math.MaxInt64)
+	capture = connect(t, opts)
+	var saved BaselineCaptureResult
+	if err := call(t, capture, "capture_regression_baseline", in, &saved); err != "" {
+		t.Fatal(err)
+	}
+	for _, trial := range saved.Trials {
+		skipIfLimited(t, LoadTestResult{GeneratorLimited: trial.Evidence.TimerLagP99Ms != nil &&
+			*trial.Evidence.TimerLagP99Ms > trial.Evidence.TimerLimitMs})
+	}
+	if saved.Outcome != "captured" || saved.Baseline == nil || saved.Baseline.TrialCount != 3 || len(saved.Trials) != 3 ||
+		saved.RequestUnits != 6 || saved.LoadSeconds != 0.6 || hits.Load() != 12 {
+		t.Fatalf("want three saved trials, got %+v and %d hits", saved, hits.Load())
+	}
+	if err := capture.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	short := opts
+	short.Policy.MaxTotalDuration = 599 * time.Millisecond
+	var got RegressionResult
+	if err := call(t, connect(t, short), "check_regression", in, &got); !strings.Contains(err, "shared load budget exhausted") || hits.Load() != 12 {
+		t.Fatalf("a partial budget sent traffic or was accepted: %s, %d hits", err, hits.Load())
+	}
+
+	cs := connect(t, opts)
+	oneTrial := in
+	oneTrial.Trials = 0
+	if err := call(t, cs, "check_regression", oneTrial, &got); err != "" || got.Outcome != "inconclusive" ||
+		!strings.Contains(got.Summary, "trial count") || hits.Load() != 12 {
+		t.Fatalf("trial count mismatch sent traffic or was accepted: %+v, %s", got, err)
+	}
+	for _, caps := range []struct {
+		requests int64
+		duration string
+	}{{5, "600ms"}, {6, "599ms"}} {
+		tooSmall := in
+		tooSmall.MaxRequestUnits, tooSmall.MaxLoadDuration = caps.requests, caps.duration
+		if err := call(t, cs, "check_regression", tooSmall, &got); !strings.Contains(err, "above its limits") || hits.Load() != 12 {
+			t.Fatalf("per-check cap was bypassed: %s, %d hits", err, hits.Load())
+		}
+	}
+
+	lastSuccess.Store(14)
+	got = RegressionResult{}
+	if err := call(t, cs, "check_regression", in, &got); err != "" {
+		t.Fatal(err)
+	}
+	if got.Outcome != "inconclusive" || len(got.Trials) != 3 || got.RequestUnits != 6 || got.LoadSeconds != 0.6 || hits.Load() != 18 {
+		t.Fatalf("want a mixed batch with three candidate reports, got %+v and %d hits", got, hits.Load())
+	}
+	for i, want := range []string{"passed", "regressed", "regressed"} {
+		trial := got.Trials[i]
+		if trial.Evidence.TimerLagP99Ms != nil && *trial.Evidence.TimerLagP99Ms > trial.Evidence.TimerLimitMs {
+			t.Skip("the generator could not keep time")
+		}
+		if trial.Outcome != want || len(trial.Comparisons) != 3 || trial.Evidence.Scheduled != 2 {
+			t.Fatalf("trial %d should be %s with evidence against every baseline, got %+v", i+1, want, trial)
+		}
+		for j, c := range trial.Comparisons {
+			if c.BaselineRunID != saved.Trials[j].RunID || c.Outcome != want {
+				t.Fatalf("trial %d baseline comparison %d: %+v", i+1, j+1, c)
+			}
+		}
+	}
+	if err := call(t, cs, "check_regression", in, &got); !strings.Contains(err, "shared load budget exhausted") || hits.Load() != 18 {
+		t.Fatalf("batch failed to charge its full budget: %s, %d hits", err, hits.Load())
+	}
+}
+
+func TestRegressionTrialAgreementNeedsEveryComparison(t *testing.T) {
+	baselines := []regressionRun{
+		{RunID: "fast", Summary: baselineSummary(10 * time.Millisecond)},
+		{RunID: "slow", Summary: baselineSummary(20 * time.Millisecond)},
+	}
+	for _, test := range []struct {
+		name     string
+		latency  time.Duration
+		expected string
+	}{
+		{"passed against both", 10 * time.Millisecond, "passed"},
+		{"regressed against both", 30 * time.Millisecond, "regressed"},
+		{"varies with baseline", 15 * time.Millisecond, "inconclusive"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			run := regressionRun{RunID: "run", Summary: baselineSummary(test.latency)}
+			out := RegressionResult{TrialCount: 2}
+			if err := out.compareTrials(baselines, []regressionRun{run, run}, CompareInput{}); err != nil {
+				t.Fatal(err)
+			}
+			if out.Outcome != test.expected || len(out.Trials) != 2 {
+				t.Fatalf("want %s, got %+v", test.expected, out)
+			}
+		})
+	}
+	out := RegressionResult{TrialCount: 2}
+	if err := out.compareTrials(baselines, baselines[:1], CompareInput{}); err != nil {
+		t.Fatal(err)
+	}
+	if out.Outcome != "inconclusive" || len(out.Trials) != 1 || out.Trials[0].Outcome != "passed" {
+		t.Fatalf("an interrupted batch should preserve partial evidence and fail the gate: %+v", out)
 	}
 }

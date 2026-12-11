@@ -165,9 +165,14 @@ func (s *service) addTools(srv *mcp.Server) {
 	}, s.explainRun)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "check_regression", Title: "Run a bounded regression check",
-		Description: "Run a workload against a named saved baseline and return a regression verdict with evidence. Requires explicit request and scheduled duration caps. Checks baseline compatibility, target policy and shared budget before sending load.",
+		Description: "Run a workload against a named saved baseline and return a regression verdict with evidence. Match the baseline's trial count. For repeated trials, all comparisons must agree. Explicit request and scheduled duration caps apply to the full batch.",
 		Annotations: &mcp.ToolAnnotations{OpenWorldHint: ptr(true), DestructiveHint: ptr(false)},
 	}, s.checkRegression)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "capture_regression_baseline", Title: "Capture a known-good regression baseline",
+		Description: "Run the regression workload on a known-good deployment and save a new immutable named baseline when every trial is usable. Uses the same workload, trial count, and full-batch limits as check_regression. Requires -baseline-dir.",
+		Annotations: &mcp.ToolAnnotations{OpenWorldHint: ptr(true), DestructiveHint: ptr(false)},
+	}, s.captureRegressionBaseline)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "load_test",
 		Title:       "Load test an HTTP or gRPC service",
@@ -201,7 +206,7 @@ func (s *service) addTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_baselines",
 		Title:       "List saved baselines",
-		Description: "List named baselines saved in the configured baseline directory. Use a baseline name as compare_runs.baseline.",
+		Description: "List named baselines in the configured directory, with a run ID for single-run baselines or a trial count for repeated baselines. Use the name with check_regression.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.listBaselines)
 	srv.AddResourceTemplate(&mcp.ResourceTemplate{

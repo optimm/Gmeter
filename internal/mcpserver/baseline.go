@@ -20,8 +20,8 @@ import (
 
 var baselineNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
-const saveBaselineDescription = `Save a completed load_test, run_plan, start_run, check_slo or check_regression report under a stable name.
-The name can be used by compare_runs and check_regression across server restarts. This requires starting Gmeter with -baseline-dir.
+const saveBaselineDescription = `Save an individual completed load report under a stable name.
+The name can be used by compare_runs and check_regression across server restarts. Use capture_regression_baseline to save several trials under one name. Both tools require -baseline-dir.
 Saved baseline names are immutable; choose a new name for each captured baseline.`
 
 type SaveBaselineInput struct {
@@ -30,9 +30,10 @@ type SaveBaselineInput struct {
 }
 
 type BaselineInfo struct {
-	Name      string    `json:"name"`
-	RunID     string    `json:"run_id"`
-	CreatedAt time.Time `json:"created_at"`
+	Name       string    `json:"name"`
+	RunID      string    `json:"run_id,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	TrialCount int       `json:"trial_count,omitempty"`
 }
 
 type BaselineList struct {
@@ -41,7 +42,32 @@ type BaselineList struct {
 
 type savedBaseline struct {
 	BaselineInfo
-	Summary report.Summary `json:"summary"`
+	Summary report.Summary  `json:"summary,omitzero"`
+	Trials  []regressionRun `json:"trials,omitempty"`
+}
+
+func (b savedBaseline) reports() []regressionRun {
+	if len(b.Trials) != 0 {
+		return b.Trials
+	}
+	return []regressionRun{{RunID: b.RunID, Summary: b.Summary}}
+}
+
+func (b savedBaseline) valid() bool {
+	if len(b.Trials) == 0 {
+		return b.RunID != "" && b.TrialCount == 0
+	}
+	if b.RunID != "" || b.TrialCount != len(b.Trials) || b.TrialCount < 2 || b.TrialCount > maxRegressionTrials {
+		return false
+	}
+	seen := make(map[string]bool, b.TrialCount)
+	for _, trial := range b.Trials {
+		if trial.RunID == "" || seen[trial.RunID] {
+			return false
+		}
+		seen[trial.RunID] = true
+	}
+	return true
 }
 
 type baselineStore struct {
@@ -79,7 +105,7 @@ func newBaselineStore(dir string) *baselineStore {
 			s.err = fmt.Errorf("decode saved baseline %q: %w", path, err)
 			return s
 		}
-		if !baselineNamePattern.MatchString(item.Name) || entry.Name() != baselineFilename(item.Name) || item.RunID == "" {
+		if !baselineNamePattern.MatchString(item.Name) || entry.Name() != baselineFilename(item.Name) || !item.valid() {
 			s.err = fmt.Errorf("invalid saved baseline %q", path)
 			return s
 		}
@@ -124,12 +150,24 @@ func (s *baselineStore) get(name string) (savedBaseline, bool, error) {
 }
 
 func (s *baselineStore) save(name, runID string, summary report.Summary) (BaselineInfo, error) {
+	return s.saveTrials(name, []regressionRun{{RunID: runID, Summary: summary}})
+}
+
+func (s *baselineStore) saveTrials(name string, trials []regressionRun) (BaselineInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.validateNewName(name); err != nil {
 		return BaselineInfo{}, err
 	}
-	item := savedBaseline{BaselineInfo: BaselineInfo{Name: name, RunID: runID, CreatedAt: time.Now().UTC()}, Summary: summary}
+	item := savedBaseline{BaselineInfo: BaselineInfo{Name: name, CreatedAt: time.Now().UTC()}}
+	if len(trials) == 1 {
+		item.RunID, item.Summary = trials[0].RunID, trials[0].Summary
+	} else {
+		item.TrialCount, item.Trials = len(trials), trials
+	}
+	if !item.valid() {
+		return BaselineInfo{}, fmt.Errorf("invalid run reports for baseline %q", name)
+	}
 	data, err := json.MarshalIndent(item, "", "  ")
 	if err != nil {
 		return BaselineInfo{}, fmt.Errorf("encode baseline %q: %w", name, err)

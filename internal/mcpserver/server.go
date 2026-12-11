@@ -68,7 +68,7 @@ const instructions = `Gmeter load-tests HTTP and gRPC services (unary or streami
 
 Use start_run with a plan ID to return immediately, get_run to check it later, and cancel_run to stop it. Use the run's state to distinguish a completed report from a partial one.
 Use explain_run for the recorded evidence and a suggested next step. Supply a baseline if you want it to explain a regression.
-Use check_regression to repeat a saved workload configuration against a named baseline with explicit request and time caps. Only a passed outcome clears the regression gate.
+Use capture_regression_baseline on a known-good deployment, then use the same workload, trial count and explicit batch caps with check_regression on the candidate. Only a passed outcome clears the regression gate.
 
 Latency is measured from when each request was due, not when it was sent, so a server that stalls cannot hide
 the requests that queued behind the stall (coordinated omission). Read "corrected" latency as what users saw

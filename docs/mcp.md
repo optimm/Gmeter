@@ -42,10 +42,11 @@ container "loopback" is the container, not your machine, so to reach a service o
 | `load_test` | Sends a constant or shaped load (`rate` and `duration`, or `stages`) at an HTTP URL or a gRPC method (unary or streaming), or a [journey](journeys.md) scenario (`journey: {file: "name.yaml", rate: 5, duration: "10s"}`), and reports the result. |
 | `find_capacity` | Finds the highest rate that meets a target such as `p99=50ms`, like `gmeter find`. |
 | `check_slo` | Checks an SLO at the requested load and returns `met`, `missed`, or `inconclusive` with evidence. |
-| `check_regression` | Runs a reusable workload against a named baseline within explicit traffic caps and returns one regression verdict with evidence. |
+| `capture_regression_baseline` | Runs a reusable workload within explicit traffic caps and saves the usable trials under one name. |
+| `check_regression` | Runs the same workload against a named baseline and returns one regression verdict with evidence from each trial. |
 | `compare_runs` | Compares matching workloads and returns `passed`, `regressed`, or `inconclusive` for corrected p99 and an optional error rate threshold. |
 | `save_baseline` | Saves a run under a stable name for comparisons across server restarts. |
-| `list_baselines` | Lists the saved baseline names and source run IDs. |
+| `list_baselines` | Lists the saved baseline names with their source run IDs or trial counts. |
 
 A run's full report, with its latency histograms, can be read as the resource `gmeter://runs/{run_id}`. Start Gmeter
 with `-run-dir DIR` to retain background reports across restarts, and `-baseline-dir DIR` to enable durable baselines. An agent can save
@@ -66,10 +67,9 @@ reserve capacity. The server checks the target policy and available budget again
 
 ### Reusing a regression check
 
-Capture a completed run on a known-good deployment and save it with `save_baseline`. Keep the baseline
-directory configured with `-baseline-dir` across checks. Reuse the same workload and URL after deploying
-the candidate. Save the `check_regression` arguments alongside the deployment configuration so an MCP
-client can submit the same check each time. For example:
+Call `capture_regression_baseline` on a known-good deployment. Keep the baseline directory configured
+with `-baseline-dir` across checks. Call `check_regression` after deploying the candidate using the same
+JSON payload and target URL. For example:
 
 ```json
 {
@@ -80,8 +80,9 @@ client can submit the same check each time. For example:
     "duration": "10s",
     "workers": 4
   },
-  "max_request_units": 200,
-  "max_load_duration": "10s",
+  "trials": 3,
+  "max_request_units": 600,
+  "max_load_duration": "30s",
   "threshold_pct": 20,
   "error_threshold_points": 0
 }
@@ -89,16 +90,24 @@ client can submit the same check each time. For example:
 
 For this example, the operator allows `staging.example.com` in the MCP server configuration.
 Keep credentials in the client environment and inject them into the tool arguments if needed.
-The payload caps a single check. The shared server budget and target policy still apply.
-Scheduled duration excludes drain time. The tool checks the fingerprint and the baseline's
-evidence before generating traffic. Use `plan_test` with the inner `workload` to preview its cost.
+The request and duration caps apply to the whole batch. The shared server budget and target policy still
+apply. Gmeter charges the full batch before starting the first trial and runs trials sequentially.
+Scheduled duration excludes drain time. The check verifies the workload fingerprint, trial count, and
+baseline evidence before sending traffic. Use `plan_test` with the inner `workload` to preview one trial's cost.
 
-Proceed only when `outcome` is `passed`. A `regressed` result exceeded a threshold.
-An `inconclusive` result has insufficient evidence, with reasons in the response.
-Tool errors cover invalid input, policy or budget refusal, and execution failures.
-When the test produces a report, the response includes the run ID, scheduled cost, reasons,
-and an explanation with measured evidence and a suggested next step. The report is available
-as `gmeter://runs/{run_id}` during the MCP session.
+Set `trials` to a count from 1 to 10. Omitting it or setting it to zero runs one trial. Existing single-run
+baselines saved with `save_baseline` work with one trial. Capture saves a repeated baseline only when every
+trial is usable.
+
+The repeated check compares every candidate trial against every baseline trial. All comparisons must
+pass for the batch to pass, or all must regress for it to return `regressed`. Mixed results, unusable
+evidence, and interrupted batches return `inconclusive`. Each returned trial includes its run ID,
+measured evidence, and the individual comparisons when checking a candidate. Use `check_regression`
+for a named repeated baseline. `compare_runs` and `explain_run` compare individual reports.
+
+Single-trial calls include the run ID and explanation at the top level. Trial reports are available as
+`gmeter://runs/{run_id}` during the MCP session. Tool errors cover invalid input, preflight refusals
+and failures before any report is available.
 
 CI can capture a named baseline and check a candidate using the same JSON payload with
 [`gmeter regression`](ci.md#run-the-agents-regression-check-in-ci).
@@ -203,8 +212,8 @@ An agent that can send load is not the owner of what it sends it to, so the serv
   (default 2m) and `-max-workers` in flight (default 200). A search never goes above `-max-rate`.
 - **Shared budget.** All load tools draw from `-max-total-requests` (default 1,000,000 request units)
   and `-max-total-duration` (default 30m of scheduled load). The budgets reset on server restart.
-  `-max-concurrent-runs` (default 1) limits active load calls, with a capacity search holding one
-  slot for the whole search. Each admission charges the full schedule up front, including a
+  `-max-concurrent-runs` (default 1) limits active load calls. Each capacity search or regression batch
+  holds one slot until its trials finish. Each admission charges the full schedule up front, including a
   canceled run. A capacity search charges each warmup and measurement together before the trial
   starts, including confirmation trials. If it runs out partway through, the result sets
   `incomplete` and `stop_reason`.

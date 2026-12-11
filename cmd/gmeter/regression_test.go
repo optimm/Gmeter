@@ -246,3 +246,61 @@ func TestRegressionCommandCapturesBaseline(t *testing.T) {
 		t.Fatalf("want a passing check against the CLI baseline, got exit %d and %+v (stderr %s)", code, verdict, &stderr)
 	}
 }
+
+func TestRegressionCommandChecksRepeatedBaseline(t *testing.T) {
+	var hits atomic.Int64
+	var failAfter atomic.Int64
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := hits.Add(1)
+		time.Sleep(10 * time.Millisecond)
+		if cutoff := failAfter.Load(); cutoff != 0 && n > cutoff {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer target.Close()
+
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "regression.json")
+	config := []byte(`{"baseline":"release-1","trials":2,"max_request_units":4,"max_load_duration":"400ms",
+		"threshold_pct":1000,"error_threshold_points":0,"workload":{"url":"` + target.URL + `","rate":10,"duration":"200ms","workers":2}}`)
+	if err := os.WriteFile(configPath, config, 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"regression", "-config", configPath, "-baseline-dir", filepath.Join(dir, "baselines")}
+	invoke := func(flags []string, out any) (int, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), flags, &stdout, &stderr)
+		if err := json.Unmarshal(stdout.Bytes(), out); err != nil {
+			t.Fatalf("reading result: %v (exit %d, stderr %s)", err, code, &stderr)
+		}
+		return code, stderr.String()
+	}
+	checkGenerator := func(trials []mcpserver.RegressionTrialResult) {
+		t.Helper()
+		for _, trial := range trials {
+			e := trial.Evidence
+			if e == nil {
+				t.Fatalf("trial %q is missing evidence", trial.RunID)
+			}
+			if e.TimerLagP99Ms != nil && *e.TimerLagP99Ms > e.TimerLimitMs {
+				t.Skip("the generator could not keep time")
+			}
+		}
+	}
+	var capture mcpserver.BaselineCaptureResult
+	code, stderr := invoke(append(args, "-capture-baseline"), &capture)
+	checkGenerator(capture.Trials)
+	if code != 0 || capture.Outcome != "captured" || capture.Baseline == nil ||
+		capture.Baseline.TrialCount != 2 || len(capture.Trials) != 2 || hits.Load() != 4 {
+		t.Fatalf("want two captured trials, got exit %d and %+v (stderr %s)", code, capture, stderr)
+	}
+	failAfter.Store(6)
+	var got mcpserver.RegressionResult
+	code, stderr = invoke(args, &got)
+	checkGenerator(got.Trials)
+	if code != 3 || got.Outcome != "inconclusive" || len(got.Trials) != 2 || hits.Load() != 8 ||
+		got.Trials[0].Outcome != "passed" || got.Trials[1].Outcome != "regressed" {
+		t.Fatalf("want inconclusive with two distinct trial verdicts, got exit %d and %+v (stderr %s)", code, got, stderr)
+	}
+}

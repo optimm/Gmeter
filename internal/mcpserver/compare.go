@@ -57,6 +57,7 @@ type Comparison struct {
 }
 
 const compareDescription = `Compare two runs made by this server, by run_id or saved baseline name, and say whether the second regressed.
+For a saved baseline with multiple trials, use check_regression.
 
 Read outcome first. The comparison gates on corrected p99 against threshold_pct (default 20%).
 Set error_threshold_points to also gate on the error rate increase, in percentage points. Zero allows no increase.
@@ -252,6 +253,9 @@ func (s *service) comparisonRun(idOrName string) (report.Summary, bool, error) {
 	baseline, ok, err := s.baselines.get(idOrName)
 	if err != nil || !ok {
 		return report.Summary{}, false, err
+	}
+	if baseline.TrialCount > 1 {
+		return report.Summary{}, false, fmt.Errorf("baseline %q contains %d trials; use check_regression to compare against all of them", idOrName, baseline.TrialCount)
 	}
 	return baseline.Summary, true, nil
 }

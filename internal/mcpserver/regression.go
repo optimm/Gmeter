@@ -31,6 +31,7 @@ type RegressionResult struct {
 	LoadSeconds  float64                 `json:"load_seconds" jsonschema:"scheduled load duration for the full batch before drain"`
 	RunID        string                  `json:"run_id,omitempty"`
 	Explanation  *ExplainResult          `json:"explanation,omitempty"`
+	Triage       *RegressionTriage       `json:"triage,omitempty"`
 	TrialCount   int                     `json:"trial_count,omitempty"`
 	Trials       []RegressionTrialResult `json:"trials,omitempty"`
 }

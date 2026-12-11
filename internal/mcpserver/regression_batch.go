@@ -28,11 +28,14 @@ type RegressionTrialResult struct {
 }
 
 type RegressionTrialComparison struct {
-	BaselineRunID   string   `json:"baseline_run_id"`
-	Outcome         string   `json:"outcome"`
-	Reasons         []string `json:"reasons,omitempty"`
-	P99ChangePct    *float64 `json:"p99_change_pct"`
-	ErrorRisePoints *float64 `json:"error_rise_points"`
+	BaselineRunID      string         `json:"baseline_run_id"`
+	Outcome            string         `json:"outcome"`
+	Reasons            []string       `json:"reasons,omitempty"`
+	P99ChangePct       *float64       `json:"p99_change_pct"`
+	ErrorRisePoints    *float64       `json:"error_rise_points"`
+	P99Regressed       bool           `json:"p99_regressed,omitempty"`
+	ErrorsRegressed    bool           `json:"errors_regressed,omitempty"`
+	LargestP99Increase *LatencyChange `json:"largest_p99_increase,omitempty"`
 }
 
 func (run regressionRun) explanation() ExplainResult {
@@ -155,6 +158,9 @@ func (out *RegressionResult) compareTrials(baselines, runs []regressionRun, in C
 			out.Reasons = append(out.Reasons, "trial comparisons disagreed or could not establish a verdict; see each trial's comparisons")
 		}
 	}
+	if out.Outcome != "passed" {
+		out.Triage = out.triageTrials(runs)
+	}
 	return nil
 }
 
@@ -167,10 +173,18 @@ func (run regressionRun) compareWithBaselines(baselines []regressionRun, in Comp
 		if err != nil {
 			return RegressionTrialResult{}, err
 		}
-		trial.Comparisons = append(trial.Comparisons, RegressionTrialComparison{
+		pair := RegressionTrialComparison{
 			BaselineRunID: baseline.RunID, Outcome: c.Outcome, Reasons: c.Reasons,
 			P99ChangePct: c.P99ChangePct, ErrorRisePoints: c.ErrorRisePoints,
-		})
+		}
+		if c.Outcome == "regressed" {
+			pair.ErrorsRegressed = c.ErrorsRegressed != nil && *c.ErrorsRegressed
+			pair.P99Regressed = c.Regressed && baseline.Summary.Corrected.Count > 0 && run.Summary.Corrected.Count > 0
+			if pair.P99Regressed {
+				pair.LargestP99Increase = largestP99Increase(baseline.Summary, run.Summary)
+			}
+		}
+		trial.Comparisons = append(trial.Comparisons, pair)
 		outcomes = append(outcomes, c.Outcome)
 	}
 	trial.Outcome = agreedOutcome(outcomes)

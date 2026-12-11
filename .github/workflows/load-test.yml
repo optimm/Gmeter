@@ -166,6 +166,7 @@ jobs:
           assert [(check["name"], check["outcome"]) for check in result["checks"]] == [
               ("search", "passed"), ("checkout", "regressed")
           ], result
-          assert result["checks"][1]["result"]["trials"], result
-          print("The failed gate uploaded its verdict with per-trial evidence.")
+          checkout = result["checks"][1]["result"]
+          assert checkout["trials"] and checkout["triage"]["diagnosis"] == "error_regression", result
+          print("The failed gate uploaded its verdict with per-trial evidence and triage.")
           PY

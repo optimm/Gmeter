@@ -111,6 +111,13 @@ evidence, and interrupted batches return `inconclusive`. Each returned trial inc
 measured evidence, and the individual comparisons when checking a candidate. Use `check_regression`
 for a named repeated baseline. `compare_runs` and `explain_run` compare individual reports.
 
+A repeated check with trial reports and a regressed or inconclusive verdict includes `triage` with a
+diagnosis and a suggested next step. Gmeter names a stage or journey step only when it had the largest
+corrected p99 increase in every candidate-to-baseline comparison, with at least 100 samples on each side for that location.
+The location includes the range of increases across those comparisons. If the generator fell behind
+or the comparisons disagree, triage explains the uncertainty. Suite results include triage for each
+workload that produced one.
+
 Single-trial calls include the run ID and explanation at the top level. Trial reports are available as
 `gmeter://runs/{run_id}` during the MCP session. Tool errors cover invalid input, preflight refusals
 and failures before any report is available.

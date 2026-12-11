@@ -272,3 +272,10 @@ The JSON verdict includes the overall outcome and each workload's result. The ga
 workloads pass. Any confirmed regression makes the suite regress. Preflight blockers or unresolved
 workloads yield an inconclusive result if there is no confirmed regression. A blocked preflight stops
 the entire suite before sending any requests.
+
+### Verify the regression gate on GitHub
+
+In GitHub Actions, open the `load-test` workflow and run it with **regression-smoke** enabled. It uses a
+loopback fixture with a passing search workload and a deliberately regressing checkout workload.
+The gate job should fail. The separate verification job should pass after downloading the verdict
+artifact and checking the overall and per-workload outcomes.

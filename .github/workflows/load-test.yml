@@ -1,5 +1,5 @@
 # Example of the root GitHub Action. Once a tag carrying action.yml is published,
-# replace `uses: ./` with `uses: optimm/Gmeter@<tag>` in either job.
+# replace `uses: ./` with `uses: optimm/Gmeter@<tag>` in the example jobs.
 name: load-test
 
 on:
@@ -9,12 +9,17 @@ on:
         description: Target URL
         required: true
         default: http://127.0.0.1:8080/
+      regression-smoke:
+        description: Verify a deliberately failing regression gate against a loopback fixture
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   slo:
+    if: ${{ !inputs.regression-smoke }}
     name: Gate on a latency target
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -29,6 +34,7 @@ jobs:
           artifact-name: gmeter-slo
 
   diff:
+    if: ${{ !inputs.regression-smoke }}
     name: Gate on a p99 regression
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -50,3 +56,116 @@ jobs:
           threshold: 10
           output: candidate.json
           artifact-name: gmeter-candidate
+
+  regression-gate:
+    if: ${{ inputs.regression-smoke }}
+    name: Exercise a failing regression gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GOMAXPROCS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: Start the loopback fixture and capture two baselines
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/gmeter-smoke"
+          mkdir -p "$scratch"
+          go build -p 1 -o "$scratch/gmeter" ./cmd/gmeter
+          python3 - "$scratch" > "$scratch/server.log" 2>&1 <<'PY' &
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from pathlib import Path
+          import json
+          import sys
+          import time
+
+          scratch = Path(sys.argv[1])
+
+          class Fixture(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  time.sleep(0.015)
+                  failed = self.path == "/checkout" and (scratch / "regress").exists()
+                  self.send_response(503 if failed else 200)
+                  self.send_header("Content-Length", "0")
+                  self.end_headers()
+
+          with HTTPServer(("127.0.0.1", 0), Fixture) as server:
+              checks = []
+              for name in ("search", "checkout"):
+                  check = {
+                      "baseline": name,
+                      "trials": 2,
+                      "max_request_units": 4,
+                      "max_load_duration": "400ms",
+                      "threshold_pct": 1000,
+                      "error_threshold_points": 0,
+                      "workload": {
+                          "url": f"http://127.0.0.1:{server.server_port}/{name}",
+                          "rate": 10,
+                          "duration": "200ms",
+                          "workers": 1,
+                      },
+                  }
+                  (scratch / f"{name}.json").write_text(json.dumps(check))
+                  checks.append({"name": name, "check": check})
+              (scratch / "suite.json").write_text(json.dumps({
+                  "checks": checks, "max_request_units": 8, "max_load_duration": "800ms",
+              }))
+              (scratch / "ready").touch()
+              server.serve_forever()
+          PY
+          for attempt in {1..50}; do
+            [ ! -f "$scratch/ready" ] || break
+            sleep 0.1
+          done
+          [ -f "$scratch/ready" ] || { cat "$scratch/server.log" >&2; exit 1; }
+          for name in search checkout; do
+            "$scratch/gmeter" regression -capture-baseline \
+              -config "$scratch/$name.json" -baseline-dir "$scratch/baselines"
+          done
+          touch "$scratch/regress"
+      # Leave failure handling at its default so verification can check the job result.
+      - name: Run the regression gate
+        uses: ./
+        with:
+          regression-config: ${{ runner.temp }}/gmeter-smoke/suite.json
+          regression-suite: "true"
+          baseline-dir: ${{ runner.temp }}/gmeter-smoke/baselines
+          output: regression-smoke.json
+          artifact-name: regression-smoke-verdict
+
+  verify-regression-smoke:
+    if: ${{ always() && inputs.regression-smoke }}
+    name: Verify the gate failed and uploaded its verdict
+    needs: regression-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the gate job failed
+        shell: bash
+        env:
+          GATE_RESULT: ${{ needs.regression-gate.result }}
+        run: test "$GATE_RESULT" = failure
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: regression-smoke-verdict
+          path: verdict
+      - name: Verify the uploaded result
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          result = json.loads(Path("verdict/regression-smoke.json").read_text())
+          assert result["outcome"] == "regressed", result
+          assert [(check["name"], check["outcome"]) for check in result["checks"]] == [
+              ("search", "passed"), ("checkout", "regressed")
+          ], result
+          assert result["checks"][1]["result"]["trials"], result
+          print("The failed gate uploaded its verdict with per-trial evidence.")
+          PY

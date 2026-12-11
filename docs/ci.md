@@ -210,7 +210,51 @@ Use that config for the CLI or the GitHub Action. It resolves the current refere
 source commit in the verdict. Keep the full private baseline directory, including its `.refs` directory and
 `.workload-key`, available to the candidate job.
 
+### Draft a workload suite from OpenAPI
+
+Use a local OpenAPI 3.0 or 3.1 YAML or JSON document and select up to ten GET or HEAD operations by their
+`operationId`. In `draft.json`, supply a staging base URL, including any prefix to prepend to all paths.
+
+```json
+{
+  "base_url": "https://staging.example.com/api",
+  "operations": [
+    {"operation_id": "search", "baseline": "search-release-1", "query": {"q": "coffee"}},
+    {"operation_id": "getProduct", "baseline": "product-release-1", "path": {"id": "test-product"}}
+  ],
+  "trials": 2
+}
+```
+
+Inspect the draft and its estimated request count and scheduled time. Once the draft is complete, export
+its suite config and use the [suite preflight](#gate-a-workload-suite).
+
+```sh
+gmeter draft-suite -openapi openapi.yaml -config draft.json
+gmeter draft-suite -openapi openapi.yaml -config draft.json -suite-only > suite.json
+gmeter regression -suite -preflight -config suite.json -baseline-dir "$GMETER_BASELINES" \
+  -allow staging.example.com
+```
+
+The default profile is five requests per second for two seconds with one worker and one trial per
+operation. Set `rate`, `duration`, `workers` or `trials` in the draft settings to override it.
+Gmeter sets each check's caps and the suite caps from the schedule. Each operation needs a `baseline`
+name or a promoted `environment`. Capture the baseline on a known-good deployment using the generated
+check's workload and trial count if it has yet to be saved.
+
+The draft accepts scalar path and query values and request headers, including a `Cookie` header if
+needed. It flags missing required parameters and authentication inputs. It checks the presence of auth
+values. Keep any draft settings or output containing test credentials private, since those values are
+included in the generated workload. Drafting runs offline. It ignores spec server URLs and resolves
+references only to supported local components in the same document. Drafting supports standard scalar
+parameter serialization and reads documents up to 1 MiB.
+
+If an operation needs input, the command exits with status 3 and lists the issues. With `-suite-only`,
+issues go to stderr and stdout stays empty.
+
 ### Gate a workload suite
+
+Use a [draft from your OpenAPI spec](#draft-a-workload-suite-from-openapi) or write a suite config by hand.
 
 A suite runs one to ten named workloads in order. Capture each baseline on the known-good deployment
 using that workload's individual `check` config. Keep the same workload settings when checking the candidate.

@@ -5,8 +5,7 @@ Back to the [README](../README.md).
 ## Using it from an AI agent (`gmeter mcp`)
 
 `gmeter mcp` serves Gmeter over the [Model Context Protocol](https://modelcontextprotocol.io), on stdin and stdout, so
-an AI agent can load test a service and read an answer it can rely on. It is the Go package above behind twelve
-tools, in the same binary: nothing more to install.
+an AI agent can load test a service and read an answer it can rely on. The MCP tools are part of the same Gmeter binary.
 
 Add it to your client:
 
@@ -45,6 +44,7 @@ container "loopback" is the container, not your machine, so to reach a service o
 | `capture_regression_baseline` | Runs a reusable workload within explicit traffic caps and saves the usable trials under one name. |
 | `plan_regression` | Checks the saved baseline, workload, trial count, target policy, and full batch budget without sending test traffic. |
 | `check_regression` | Runs the same workload against a named baseline and returns one regression verdict with evidence from each trial. |
+| `draft_openapi_suite` | Drafts a suite for selected OpenAPI operations, estimates its traffic and lists missing inputs. |
 | `plan_regression_suite` | Checks readiness for all workloads in a suite and previews their combined cost. |
 | `check_regression_suite` | Runs a suite sequentially under one budget and reports both the overall verdict and each workload's result. |
 | `compare_runs` | Compares matching workloads and returns `passed`, `regressed`, or `inconclusive` for corrected p99 and an optional error rate threshold. |
@@ -134,6 +134,17 @@ For `plan_regression` and `check_regression`, replace the `baseline` field with 
 Gmeter resolves that environment at the start of each call. The response records the resolved baseline,
 the commit supplied during promotion, and when it was promoted in `baseline_reference`. To compare with
 a fixed baseline across calls, pass its name directly. [Promotion command](ci.md#promote-a-known-good-baseline)
+
+### Drafting a workload suite from OpenAPI
+
+Call `draft_openapi_suite` with the [draft settings](ci.md#draft-a-workload-suite-from-openapi) and a
+`spec` string containing the OpenAPI 3.0 or 3.1 YAML or JSON. Choose up to ten GET or HEAD operation IDs
+and supply the staging base URL. Gmeter uses that URL and reads the supplied document offline.
+
+Read `request_units` and `load_seconds` to see the estimated cost across the selected operations and trials.
+If the response says `needs_input`, review each operation's `issues` and supply the missing values. A
+`drafted` response includes a `suite` object. Review it, then pass that object to `plan_regression_suite`
+to verify the target policy, existing baselines and shared budget before running anything.
 
 ### Running a workload suite
 

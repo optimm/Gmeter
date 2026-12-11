@@ -164,6 +164,11 @@ func (s *service) addTools(srv *mcp.Server) {
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.explainRun)
 	mcp.AddTool(srv, &mcp.Tool{
+		Name: "plan_regression", Title: "Preview a regression check without sending traffic",
+		Description: "Use the same inputs as check_regression to verify the saved baseline, workload, trial count, target policy, and full batch budget. Returns readiness and reasons without sending test load or reserving budget.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(true)},
+	}, s.planRegression)
+	mcp.AddTool(srv, &mcp.Tool{
 		Name: "check_regression", Title: "Run a bounded regression check",
 		Description: "Run a workload against a named saved baseline and return a regression verdict with evidence. Match the baseline's trial count. For repeated trials, all comparisons must agree. Explicit request and scheduled duration caps apply to the full batch.",
 		Annotations: &mcp.ToolAnnotations{OpenWorldHint: ptr(true), DestructiveHint: ptr(false)},

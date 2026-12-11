@@ -116,7 +116,7 @@ func hostOf(target string) (string, error) {
 	}
 	u, err := url.Parse(target)
 	if err != nil || u.Hostname() == "" {
-		return "", fmt.Errorf("%q is not a URL or host:port", target)
+		return "", fmt.Errorf("invalid target: expected a URL with a hostname or host:port")
 	}
 	return u.Hostname(), nil
 }

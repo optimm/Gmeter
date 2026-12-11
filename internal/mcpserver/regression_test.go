@@ -1,8 +1,12 @@
 package mcpserver
 
 import (
+	"context"
+	"errors"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -157,6 +161,14 @@ func TestRegressionTrialsShareBudgetAndKeepMixedVerdicts(t *testing.T) {
 	}
 
 	cs := connect(t, opts)
+	var plan RegressionPlanResult
+	if err := call(t, cs, "plan_regression", in, &plan); err != "" || !plan.Ready ||
+		plan.Baseline == nil || plan.Baseline.TrialCount != 3 || plan.TrialCount != 3 ||
+		plan.RequestUnits == nil || *plan.RequestUnits != 6 || plan.LoadSeconds == nil || *plan.LoadSeconds != 0.6 ||
+		plan.Budget.RemainingRequestUnits != 6 || plan.Budget.RemainingLoadSeconds != 0.6 ||
+		plan.Budget.ActiveRuns != 0 || hits.Load() != 12 {
+		t.Fatalf("want readiness and the full batch cost with zero traffic, got %+v, %s", plan, err)
+	}
 	oneTrial := in
 	oneTrial.Trials = 0
 	if err := call(t, cs, "check_regression", oneTrial, &got); err != "" || got.Outcome != "inconclusive" ||
@@ -198,6 +210,67 @@ func TestRegressionTrialsShareBudgetAndKeepMixedVerdicts(t *testing.T) {
 	}
 	if err := call(t, cs, "check_regression", in, &got); !strings.Contains(err, "shared load budget exhausted") || hits.Load() != 18 {
 		t.Fatalf("batch failed to charge its full budget: %s, %d hits", err, hits.Load())
+	}
+	plan = RegressionPlanResult{}
+	if err := call(t, cs, "plan_regression", in, &plan); err != "" || plan.Ready ||
+		plan.Budget.RemainingRequestUnits != 0 || !strings.Contains(strings.Join(plan.Reasons, " "), "-max-total-requests") || hits.Load() != 18 {
+		t.Fatalf("want a blocked preview after spending the budget, got %+v, %s", plan, err)
+	}
+}
+
+func TestRegressionPreflightReportsBlockersWithoutWritingAKey(t *testing.T) {
+	var hits atomic.Int32
+	url := target(t, func(http.ResponseWriter, *http.Request) { hits.Add(1) })
+	ctx := context.Background()
+	opts := Options{BaselineDir: t.TempDir()}
+	in := RegressionInput{
+		Baseline: "release-1", MaxRequestUnits: 2, MaxLoadDuration: "200ms",
+		Workload: LoadTestInput{TargetInput: TargetInput{URL: url, Workers: 1}, Rate: 10, Duration: "200ms"},
+	}
+	s := newService(opts)
+	if _, err := s.baselines.save(in.Baseline, "fixture-run", baselineSummary(10*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := PlanRegression(ctx, opts, in)
+	if err != nil || plan.Ready || !strings.Contains(plan.Summary, "key is missing") {
+		t.Fatalf("want missing-key blocker, got %+v, %v", plan, err)
+	}
+	got, err := RunRegression(ctx, opts, in)
+	if err != nil || got.Outcome != "inconclusive" || got.Summary != plan.Summary {
+		t.Fatalf("want the live check to report the same blocker, got %+v, %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(opts.BaselineDir, workloadKeyFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("checking an existing baseline must leave the missing key untouched: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		change func(*RegressionInput)
+		reason string
+	}{
+		{"unknown baseline", func(in *RegressionInput) { in.Baseline = "missing" }, "no saved baseline"},
+		{"too many trials", func(in *RegressionInput) {
+			in.Trials, in.MaxRequestUnits, in.MaxLoadDuration = 2, 4, "400ms"
+		}, "baseline trial count is 1"},
+		{"policy refusal", func(in *RegressionInput) { in.Workload.URL = "http://192.0.2.1/" }, "not allowed"},
+		{"invalid URL", func(in *RegressionInput) {
+			in.Workload.URL = strings.Replace(url, "http://", "ftp://", 1) + "?token=fixture-secret"
+		}, "url must be http(s)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := in
+			tc.change(&input)
+			got, err := PlanRegression(ctx, opts, input)
+			if err != nil || got.Ready || !strings.Contains(strings.Join(got.Reasons, " "), tc.reason) {
+				t.Fatalf("want %q, got %+v, %v", tc.reason, got, err)
+			}
+			if strings.Contains(strings.Join(got.Reasons, " "), "fixture-secret") {
+				t.Fatal("preflight exposed the target's query")
+			}
+		})
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("preflight sent %d requests", hits.Load())
 	}
 }
 

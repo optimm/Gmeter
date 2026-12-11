@@ -55,7 +55,7 @@ type regressionBatch struct {
 }
 
 func (s *service) prepareRegressionBatch(ctx context.Context, in RegressionInput, maxDuration time.Duration) (regressionBatch, error) {
-	load, err := s.prepareLoad(ctx, in.Workload)
+	load, err := s.compileLoad(ctx, in.Workload)
 	if err != nil {
 		return regressionBatch{}, err
 	}
@@ -64,11 +64,12 @@ func (s *service) prepareRegressionBatch(ctx context.Context, in RegressionInput
 		return regressionBatch{}, fmt.Errorf("the scheduled regression batch is too large to estimate")
 	}
 	cost := loadCost{load.cost.requests * int64(trials), load.cost.duration * time.Duration(trials)}
+	batch := regressionBatch{load: load, cost: cost, trials: trials}
 	if cost.requests > in.MaxRequestUnits || cost.duration > maxDuration {
-		return regressionBatch{}, fmt.Errorf("regression batch needs %d request units and %v of scheduled load across %d trials, above its limits of %d request units and %v",
+		return batch, fmt.Errorf("regression batch needs %d request units and %v of scheduled load across %d trials, above its limits of %d request units and %v",
 			cost.requests, cost.duration, trials, in.MaxRequestUnits, maxDuration)
 	}
-	return regressionBatch{load: load, cost: cost, trials: trials}, nil
+	return batch, nil
 }
 
 func (s *service) executeRegressionBatch(ctx context.Context, req *mcp.CallToolRequest, batch regressionBatch) ([]regressionRun, error) {

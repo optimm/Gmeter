@@ -136,6 +136,16 @@ can also use a baseline saved with MCP's `save_baseline`.
 
 Make the same baseline directory available to the candidate job, including its private `.workload-key`.
 Preserve owner-only permissions on the key. Keep the workload settings and URL identical across deployments.
+To preview the gate from a shell step, use the same config and target policy as the live check:
+
+```sh
+gmeter regression -preflight -config regression.json -baseline-dir "$GMETER_BASELINES" \
+  -allow staging.example.com
+```
+
+Preflight sends no test traffic. It prints JSON with `ready`, any blocking reasons, and the full batch cost
+when estimated. It exits 0 for ready, 3 for blocked, and 2 for command errors.
+
 After the candidate is deployed and the baseline directory is available, add this step to the pull request job:
 
 ```yaml

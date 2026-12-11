@@ -72,6 +72,10 @@ func (s *service) captureRegressionBaseline(ctx context.Context, req *mcp.CallTo
 	if err != nil {
 		return nil, BaselineCaptureResult{}, err
 	}
+	batch.load.fingerprint, err = s.workloads.fingerprint(batch.load.cfg)
+	if err != nil {
+		return nil, BaselineCaptureResult{}, err
+	}
 	runs, err := s.executeRegressionBatch(ctx, req, batch)
 	if len(runs) == 0 && err != nil {
 		return nil, BaselineCaptureResult{}, err
@@ -143,65 +147,28 @@ func captureBaselineIssues(summary report.Summary) []string {
 }
 
 func (s *service) checkRegression(ctx context.Context, req *mcp.CallToolRequest, in RegressionInput) (*mcp.CallToolResult, RegressionResult, error) {
-	maxDuration, err := in.validate()
+	prepared, err := s.prepareRegressionCheck(ctx, in)
 	if err != nil {
 		return nil, RegressionResult{}, err
 	}
-	if s.baselines.dir == "" {
-		return nil, RegressionResult{}, fmt.Errorf("durable baselines are disabled; start Gmeter with -baseline-dir DIR")
-	}
-	base, ok, err := s.baselines.get(in.Baseline)
-	if err != nil {
-		return nil, RegressionResult{}, err
-	}
-	if !ok {
-		return nil, RegressionResult{}, fmt.Errorf("no saved baseline %q", in.Baseline)
-	}
-	batch, err := s.prepareRegressionBatch(ctx, in, maxDuration)
-	if err != nil {
-		return nil, RegressionResult{}, err
-	}
+	base, batch := prepared.baseline, prepared.batch
 	out := RegressionResult{
 		Baseline: base.BaselineInfo, RequestUnits: batch.cost.requests, LoadSeconds: batch.cost.duration.Seconds(),
 	}
 	if batch.trials > 1 {
 		out.TrialCount = batch.trials
 	}
-	baselineRuns := base.reports()
-	if len(baselineRuns) != batch.trials {
-		out.Outcome = "inconclusive"
-		out.Summary = "The requested trial count does not match the saved baseline. No test traffic was sent."
-		out.Reasons = []string{fmt.Sprintf("the baseline contains %d trials and the check requested %d; use the same trial count", len(baselineRuns), batch.trials)}
+	if len(prepared.reasons) > 0 {
+		out.Outcome, out.Summary, out.Reasons = "inconclusive", prepared.summary, prepared.reasons
 		return nil, out, nil
 	}
 	compare := in.comparison()
-	for _, baseline := range baselineRuns {
-		if baseline.Summary.Run.WorkloadFingerprint != batch.load.fingerprint {
-			out.Outcome = "inconclusive"
-			out.Summary = "The proposed workload does not match the saved baseline. No test traffic was sent."
-			out.Reasons = []string{"workload fingerprint differs or is missing; check the workload settings and baseline directory or capture a fresh baseline"}
-			return nil, out, nil
-		}
-		// Each baseline trial must be able to pass a comparison with itself.
-		preflight, err := compareReports(baseline.Summary, baseline.Summary, compare)
-		if err != nil {
-			return nil, RegressionResult{}, err
-		}
-		if !preflight.Pass {
-			out.Outcome, out.Reasons = "inconclusive", preflight.Reasons
-			out.Summary = "The saved baseline has insufficient evidence for this gate. No test traffic was sent."
-			if batch.trials > 1 {
-				out.Reasons = append([]string{fmt.Sprintf("baseline trial %s has insufficient evidence", baseline.RunID)}, out.Reasons...)
-			}
-			return nil, out, nil
-		}
-	}
 	runs, err := s.executeRegressionBatch(ctx, req, batch)
 	if len(runs) == 0 && err != nil {
 		return nil, RegressionResult{}, err
 	}
 	if batch.trials > 1 {
-		err := out.compareTrials(baselineRuns, runs, compare)
+		err := out.compareTrials(base.reports(), runs, compare)
 		return nil, out, err
 	}
 	run := runs[0]

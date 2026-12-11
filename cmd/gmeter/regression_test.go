@@ -295,6 +295,18 @@ func TestRegressionCommandChecksRepeatedBaseline(t *testing.T) {
 		capture.Baseline.TrialCount != 2 || len(capture.Trials) != 2 || hits.Load() != 4 {
 		t.Fatalf("want two captured trials, got exit %d and %+v (stderr %s)", code, capture, stderr)
 	}
+	var plan mcpserver.RegressionPlanResult
+	code, stderr = invoke(append(args, "-preflight"), &plan)
+	if code != 0 || !plan.Ready || plan.TrialCount != 2 || plan.RequestUnits == nil || *plan.RequestUnits != 4 ||
+		plan.LoadSeconds == nil || *plan.LoadSeconds != 0.4 || hits.Load() != 4 {
+		t.Fatalf("want ready preview without traffic, got exit %d and %+v (stderr %s)", code, plan, stderr)
+	}
+	plan = mcpserver.RegressionPlanResult{}
+	code, stderr = invoke(append(args, "-preflight", "-max-total-requests", "3"), &plan)
+	if code != 3 || plan.Ready || plan.RequestUnits == nil || *plan.RequestUnits != 4 ||
+		plan.Budget.RemainingRequestUnits != 3 || hits.Load() != 4 {
+		t.Fatalf("want blocked preview without traffic, got exit %d and %+v (stderr %s)", code, plan, stderr)
+	}
 	failAfter.Store(6)
 	var got mcpserver.RegressionResult
 	code, stderr = invoke(args, &got)

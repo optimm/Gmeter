@@ -22,10 +22,11 @@ func runRegression(ctx context.Context, args []string, stdout, stderr io.Writer)
 	fs.StringVar(&opts.ScenarioDir, "scenario-dir", "", "directory of named journey scenarios")
 	configPath := fs.String("config", "", "file containing the check_regression JSON arguments (required)")
 	capture := fs.Bool("capture-baseline", false, "capture a new named baseline on a known-good deployment")
+	preflight := fs.Bool("preflight", false, "check regression readiness without sending test traffic")
 	jsonPath := fs.String("json", "-", "where to write the JSON result (outside -baseline-dir, or - for stdout)")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: gmeter regression -config FILE -baseline-dir DIR [flags]")
-		fmt.Fprintln(stderr, "Exit codes: 0 passed or captured, 1 regressed, 2 command error, 3 inconclusive.")
+		fmt.Fprintln(stderr, "Exit codes: 0 passed, captured or ready, 1 regressed, 2 command error, 3 inconclusive or blocked.")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -36,6 +37,10 @@ func runRegression(ctx context.Context, args []string, stdout, stderr io.Writer)
 	}
 	if fs.NArg() != 0 || *configPath == "" || opts.BaselineDir == "" {
 		fs.Usage()
+		return 2
+	}
+	if *capture && *preflight {
+		fmt.Fprintln(stderr, "gmeter regression: use either -capture-baseline or -preflight")
 		return 2
 	}
 	if err := opts.Policy.Validate(); err != nil {
@@ -57,10 +62,18 @@ func runRegression(ctx context.Context, args []string, stdout, stderr io.Writer)
 	}
 	var result any
 	var outcome string
-	if *capture {
+	switch {
+	case *preflight:
+		out, planErr := mcpserver.PlanRegression(ctx, opts, in)
+		result, err = out, planErr
+		outcome = "blocked"
+		if out.Ready {
+			outcome = "ready"
+		}
+	case *capture:
 		out, captureErr := mcpserver.CaptureRegressionBaseline(ctx, opts, in)
 		result, outcome, err = out, out.Outcome, captureErr
-	} else {
+	default:
 		out, checkErr := mcpserver.RunRegression(ctx, opts, in)
 		result, outcome, err = out, out.Outcome, checkErr
 	}
@@ -73,11 +86,11 @@ func runRegression(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return 2
 	}
 	switch outcome {
-	case "passed", "captured":
+	case "passed", "captured", "ready":
 		return 0
 	case "regressed":
 		return 1
-	case "inconclusive":
+	case "inconclusive", "blocked":
 		return 3
 	default:
 		fmt.Fprintf(stderr, "gmeter regression: unknown outcome %q\n", outcome)

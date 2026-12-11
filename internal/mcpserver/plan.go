@@ -100,6 +100,15 @@ type RunPlanInput struct {
 }
 
 func (s *service) prepareLoad(ctx context.Context, in LoadTestInput) (preparedLoad, error) {
+	load, err := s.compileLoad(ctx, in)
+	if err != nil {
+		return preparedLoad{}, err
+	}
+	load.fingerprint, err = s.workloads.fingerprint(load.cfg)
+	return load, err
+}
+
+func (s *service) compileLoad(ctx context.Context, in LoadTestInput) (preparedLoad, error) {
 	cfg, _, err := s.config(ctx, in)
 	if err != nil {
 		return preparedLoad{}, err
@@ -111,11 +120,7 @@ func (s *service) prepareLoad(ctx context.Context, in LoadTestInput) (preparedLo
 	if err != nil {
 		return preparedLoad{}, err
 	}
-	fingerprint, err := s.workloads.fingerprint(cfg)
-	if err != nil {
-		return preparedLoad{}, err
-	}
-	return preparedLoad{cfg: cfg, cost: cost, fingerprint: fingerprint}, nil
+	return preparedLoad{cfg: cfg, cost: cost}, nil
 }
 
 func (s *service) planTest(ctx context.Context, _ *mcp.CallToolRequest, in LoadTestInput) (*mcp.CallToolResult, PlanResult, error) {

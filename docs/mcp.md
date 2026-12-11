@@ -43,6 +43,7 @@ container "loopback" is the container, not your machine, so to reach a service o
 | `find_capacity` | Finds the highest rate that meets a target such as `p99=50ms`, like `gmeter find`. |
 | `check_slo` | Checks an SLO at the requested load and returns `met`, `missed`, or `inconclusive` with evidence. |
 | `capture_regression_baseline` | Runs a reusable workload within explicit traffic caps and saves the usable trials under one name. |
+| `plan_regression` | Checks the saved baseline, workload, trial count, target policy, and full batch budget without sending test traffic. |
 | `check_regression` | Runs the same workload against a named baseline and returns one regression verdict with evidence from each trial. |
 | `compare_runs` | Compares matching workloads and returns `passed`, `regressed`, or `inconclusive` for corrected p99 and an optional error rate threshold. |
 | `save_baseline` | Saves a run under a stable name for comparisons across server restarts. |
@@ -68,8 +69,8 @@ reserve capacity. The server checks the target policy and available budget again
 ### Reusing a regression check
 
 Call `capture_regression_baseline` on a known-good deployment. Keep the baseline directory configured
-with `-baseline-dir` across checks. Call `check_regression` after deploying the candidate using the same
-JSON payload and target URL. For example:
+with `-baseline-dir` across checks. Preview the candidate check with `plan_regression`. When it returns
+`ready: true`, call `check_regression` with the same JSON payload and target URL. For example:
 
 ```json
 {
@@ -92,8 +93,10 @@ For this example, the operator allows `staging.example.com` in the MCP server co
 Keep credentials in the client environment and inject them into the tool arguments if needed.
 The request and duration caps apply to the whole batch. The shared server budget and target policy still
 apply. Gmeter charges the full batch before starting the first trial and runs trials sequentially.
-Scheduled duration excludes drain time. The check verifies the workload fingerprint, trial count, and
-baseline evidence before sending traffic. Use `plan_test` with the inner `workload` to preview one trial's cost.
+Scheduled duration excludes drain time. The preview reports the scheduled cost for the entire batch when it
+can estimate it. It shows the current shared budget and lists any blockers in `reasons`. The preview may
+resolve the target hostname. It sends no test traffic and reserves no budget. The live check revalidates the
+setup and available budget when it starts.
 
 Set `trials` to a count from 1 to 10. Omitting it or setting it to zero runs one trial. Existing single-run
 baselines saved with `save_baseline` work with one trial. Capture saves a repeated baseline only when every

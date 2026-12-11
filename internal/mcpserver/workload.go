@@ -35,7 +35,10 @@ func (w *workloadKey) fingerprint(cfg gmeter.Config) (string, error) {
 	if w.err != nil {
 		return "", fmt.Errorf("initialize workload fingerprint key: %w", w.err)
 	}
+	return workloadFingerprint(w.key, cfg)
+}
 
+func workloadFingerprint(key []byte, cfg gmeter.Config) (string, error) {
 	spec := struct {
 		URL, Method   string
 		Header        http.Header
@@ -64,7 +67,7 @@ func (w *workloadKey) fingerprint(cfg gmeter.Config) (string, error) {
 	if cfg.Poisson {
 		spec.Seed = cfg.Seed
 	}
-	mac := hmac.New(sha256.New, w.key)
+	mac := hmac.New(sha256.New, key)
 	if err := json.NewEncoder(mac).Encode(spec); err != nil {
 		return "", fmt.Errorf("fingerprint workload: %w", err)
 	}

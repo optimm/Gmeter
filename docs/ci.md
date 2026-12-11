@@ -3,9 +3,8 @@
 Back to the [README](../README.md).
 
 The repository root is a composite action, so a published tag can be used as `uses: optimm/Gmeter@vX.Y.Z`. It runs
-Gmeter, puts the text report in the job summary (`$GITHUB_STEP_SUMMARY`), uploads the JSON report as an artifact, and
-fails the step when a gate is missed. No new CLI flags were needed: `gmeter find` already exits 1 when no rate meets
-the target, and `gmeter diff -threshold` already exits 1 on a p99 regression.
+Gmeter, writes the result to the job summary, uploads the JSON report as an artifact, and fails the step when a
+gate is missed.
 
 ## Choose a mode
 
@@ -14,16 +13,20 @@ the target, and `gmeter diff -threshold` already exits 1 on a p99 regression.
 | Report | only `url` | `gmeter <args> -json <output> <url>` | the run cannot complete |
 | SLO gate | `slo` | `gmeter find -slo <slo> <find-args> -json <output> <url>` | no rate meets the target, the generator could not keep time, or the search was interrupted |
 | Diff gate | `baseline` | report mode, then `gmeter diff <thresholds> <baseline> <output>` | p99, errors or a replay endpoint regressed beyond the thresholds given |
+| Regression gate | `regression-config` and `baseline-dir` | `gmeter regression -config <file> -baseline-dir <dir> -json <output>` | the check regressed, was inconclusive, or failed to run |
 
 `slo` and `baseline` are mutually exclusive. A plain `gmeter` run reports warnings but exits 0; use `slo` when a
 latency target should fail the build. `gmeter diff` only gates on the thresholds you pass: no threshold means it
 prints the comparison and still exits 0.
 
+Regression gate mode reads the URL, workload, trial count, and thresholds from its JSON config. Use
+`regression-config` and `baseline-dir` together. Leave the report, SLO, and diff inputs empty.
+
 ## Inputs
 
 | Input | Default | Meaning |
 |---|---|---|
-| `url` | required | Target URL, as it would follow the flags of `gmeter` or `gmeter find`. |
+| `url` | empty | Required in report, SLO, and diff modes. Regression mode reads the URL from its config. |
 | `args` | empty | Extra flags for report or diff mode, written before the URL, e.g. `-rate 200 -duration 30s -H 'X-Env: staging'`. Do not include the URL or `-json`; the action adds `-json` last. |
 | `slo` | empty | A target such as `p99=50ms` or `p99.9=200ms`. Switches to `gmeter find`. |
 | `find-args` | empty | Extra flags for `gmeter find`, e.g. `-start 100 -max 2000 -trial 5s -confirm 1`. The action adds `-slo` and `-json`. |
@@ -31,7 +34,11 @@ prints the comparison and still exits 0.
 | `threshold` | empty | Percent by which corrected p99 may rise before `gmeter diff` fails, e.g. `10`. |
 | `error-threshold` | empty | Percentage points by which the error rate may rise before it fails. |
 | `endpoint-threshold` | empty | Percent by which a replay endpoint's p99 may rise before it fails; needs replay runs with an endpoint breakdown. |
-| `output` | `gmeter-report.json` | Path of the JSON summary to write and upload. |
+| `regression-config` | empty | Path to the [regression JSON config](mcp.md#reusing-a-regression-check). Selects regression gate mode. |
+| `baseline-dir` | empty | Private directory containing the named baseline and its `.workload-key`. Required in regression gate mode. |
+| `allow` | empty | Comma-separated list of approved hosts or ranges outside loopback for regression gate mode. |
+| `scenario-dir` | empty | Directory of named journey scenarios referenced by the regression config. |
+| `output` | `gmeter-report.json` | Path to the JSON report or verdict to write and upload. Keep it outside the baseline directory. |
 | `artifact-name` | `gmeter-report` | Name of the uploaded artifact. Give each action call in one job a different name. |
 
 `args` and `find-args` are evaluated by bash, so quote values with spaces as you would in a shell. They are workflow
@@ -39,8 +46,8 @@ code, not data from an untrusted source.
 
 ### Output
 
-The action exposes `json-path`, the absolute path of the JSON summary. The summary and the artifact both contain the
-same path, so a later step can use it without guessing where the file landed.
+The action exposes `json-path`, the absolute path where it writes the JSON report. Regression gate mode also
+exposes `regression-outcome` as `passed`, `regressed`, `inconclusive`, or `error` when the check runs.
 
 ## Examples
 
@@ -100,13 +107,14 @@ not published yet — the action falls back to `actions/setup-go` with the actio
 `./cmd/gmeter` from the checked-out action source. That makes a local action work without a prior release and keeps a
 tagged action reproducible.
 
-The report is written even when a gate fails: the summary step and the artifact upload run with `always()`. If the run
-failed before a JSON file existed, the upload warns instead of hiding the original failure with a second one.
+The summary step runs even if the gate fails. Regression gate mode uploads a verdict for passes, regressions,
+and inconclusive results. If the command fails before it writes a verdict, this mode skips the upload.
 
 ## Reading the summary
 
 The job summary shows the mode, the JSON path, the artifact name, and the run's text report in a collapsible block.
 In diff mode a second block contains the comparison, including the `REGRESSION` or `ok` line from `gmeter diff`.
+Regression mode shows the verdict in the summary and includes per-trial evidence in the JSON artifact.
 [Reading the report](reading-the-report.md#reading-the-generator-line) explains the generator line: if it says
 `generator.limited`, an SLO gate will not pass the run, because the numbers may describe the generator rather than the
 server. [Comparing runs](comparing-runs.md) explains what `gmeter diff` checks and how its thresholds are measured.
@@ -121,32 +129,53 @@ gmeter regression -capture-baseline -config regression.json -baseline-dir "$GMET
   -allow staging.example.com -json baseline-capture.json
 ```
 
-Capture saves a new baseline only if the run completes with usable corrected latency, no dropped arrivals,
+Capture saves a new baseline only if every trial completes with usable corrected latency, no dropped arrivals,
 a generator that stayed within its measured limits, and no failed requests or journey sessions. Use a fresh
-name for each baseline. An existing name is refused before the test starts. You can also use a baseline saved
-with MCP's `save_baseline`.
+name for each baseline. Gmeter refuses an existing name before the test starts. For a single trial, you
+can also use a baseline saved with MCP's `save_baseline`.
 
 Make the same baseline directory available to the candidate job, including its private `.workload-key`.
 Preserve owner-only permissions on the key. Keep the workload settings and URL identical across deployments.
-Run the gate on the candidate:
+After the candidate is deployed and the baseline directory is available, add this step to the pull request job:
+
+```yaml
+- name: Gate on repeated load tests
+  uses: optimm/Gmeter@vX.Y.Z # a tag that includes regression gate mode
+  with:
+    regression-config: ci/regression.json
+    baseline-dir: ${{ runner.temp }}/gmeter-baselines
+    allow: staging.example.com
+    output: regression-result.json
+    artifact-name: gmeter-regression
+```
+
+The action succeeds only on `passed`. It uploads the verdict file even when the check finds a regression
+or returns inconclusive. The artifact contains the verdict and evidence. Keep the baseline directory and
+workload key private.
+
+You can also invoke the same check from a shell step:
 
 ```sh
 gmeter regression -config regression.json -baseline-dir "$GMETER_BASELINES" \
   -allow staging.example.com -json regression-result.json
 ```
 
-Both invocations use `-allow` for an approved target outside loopback. For a named journey, also pass `-scenario-dir`.
-The JSON payload supplies the per-run request and time caps. The command applies the same operator limits as
-`gmeter mcp`. Keep any credentials out of checked-in config and inject them into the payload in CI.
+Set the action's `allow` input or use the CLI's `-allow` for an approved target outside loopback. For a named
+journey, set `scenario-dir` or pass `-scenario-dir`.
+Set `trials` in the JSON config to run the same workload repeatedly. Use the same count for capture and check.
+`max_request_units` and `max_load_duration` cover all trials in one invocation. Gmeter checks the full cost
+against those caps and the operator's limits before sending traffic. Keep any credentials out of checked-in
+config and inject them into the payload in CI.
 
 | Exit code | Meaning |
 |---|---|
 | 0 | The gate passed, or capture saved a baseline. |
-| 1 | Regressed. The candidate exceeded a configured threshold. |
+| 1 | Regressed. Every comparison exceeded a configured threshold. |
 | 2 | Command error, such as invalid config, target policy refusal, a duplicate baseline name, or an output error. |
-| 3 | Inconclusive. The evidence could not support a comparison or a new baseline. |
+| 3 | Inconclusive. Comparisons disagreed or the evidence could not support a verdict or a new baseline. |
 
 The command writes JSON to stdout by default. Use `-json` to write a CI artifact outside the baseline directory.
 Capture returns `outcome: "captured"` with the new baseline's identity or `outcome: "inconclusive"` with the reasons
-it was rejected. When a test produces a report, the result includes measured evidence and a suggested next step.
+it was rejected. Repeated checks include evidence for each trial and its comparison against each baseline trial.
+Single-trial results include measured evidence and a suggested next step.
 Command errors are reported on stderr. If writing the capture result fails, the baseline may already have been saved.

@@ -73,6 +73,7 @@ Use get_baseline_reference to look up the baseline promoted by the operator for 
 Use draft_openapi_suite to turn explicitly selected GET or HEAD operations from a supplied OpenAPI spec into a regression suite draft. Ask for any missing inputs and review the draft before preflight.
 For a suite with new explicit baseline names, use plan_suite_baselines, then capture_suite_baselines on a known-good deployment. Capture publishes the baselines together after every workload produces usable trials.
 Use plan_regression_suite and check_regression_suite for multiple named workloads under one shared suite budget.
+Use get_suite_reference to look up the suite promoted by the operator for an environment. To plan or check it, supply the top-level environment, the full set of named checks with their workloads and caps, and omit each check's baseline and environment. Supply expected_commit to require the same operator-supplied commit for planning and checking.
 
 Latency is measured from when each request was due, not when it was sent, so a server that stalls cannot hide
 the requests that queued behind the stall (coordinated omission). Read "corrected" latency as what users saw

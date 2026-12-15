@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -164,11 +165,71 @@ func readBaselineTransaction(path string) ([]savedBaseline, error) {
 	return items, nil
 }
 
+func (s *baselineStore) readSuiteReferenceTransaction(checks []SuiteReferenceCheck) ([]savedBaseline, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkDurable(); err != nil {
+		return nil, err
+	}
+	first := checks[0].Baseline
+	if s.transactionFor[first] == 0 {
+		if err := s.refreshTransactions(); err != nil {
+			return nil, err
+		}
+	}
+	sequence := s.transactionFor[first]
+	if sequence == 0 {
+		return nil, fmt.Errorf("no suite capture transaction contains baseline %q", first)
+	}
+	for _, check := range checks {
+		if s.transactionFor[check.Baseline] != sequence {
+			return nil, fmt.Errorf("suite baselines must come from one complete suite capture transaction: %q and %q do not belong to the same transaction", first, check.Baseline)
+		}
+	}
+	// Reopen the selected transaction so a long-running server detects files
+	// that became missing or corrupt after it cached their immutable names.
+	path := filepath.Join(s.dir, baselineTransactionsDir, baselineTransactionFilename(sequence))
+	items, err := readBaselineTransaction(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) != len(checks) {
+		return nil, fmt.Errorf("suite baseline names must match one complete suite capture transaction: configured %d baselines, transaction contains %d", len(checks), len(items))
+	}
+	byName := make(map[string]savedBaseline, len(items))
+	for _, item := range items {
+		byName[item.Name] = item
+	}
+	ordered := make([]savedBaseline, 0, len(checks))
+	for _, check := range checks {
+		item, ok := byName[check.Baseline]
+		if !ok {
+			return nil, fmt.Errorf("baseline %q is missing from suite capture transaction %q", check.Baseline, path)
+		}
+		// The gate will use the cached reports for these names. Compare their
+		// serialized values so omitted empty fields can round-trip through JSON.
+		cached, err := json.Marshal(s.all[check.Baseline])
+		if err != nil {
+			return nil, fmt.Errorf("encode cached baseline %q: %w", check.Baseline, err)
+		}
+		persisted, err := json.Marshal(item)
+		if err != nil {
+			return nil, fmt.Errorf("encode stored baseline %q: %w", check.Baseline, err)
+		}
+		if !bytes.Equal(cached, persisted) {
+			return nil, fmt.Errorf("cached baseline %q differs from suite capture transaction %q", check.Baseline, path)
+		}
+		ordered = append(ordered, item)
+	}
+	return ordered, nil
+}
+
 func (s *baselineStore) cacheTransaction(items []savedBaseline) {
+	s.transactions++
 	for _, item := range items {
 		s.all[item.Name] = item
+		s.transactionFor[item.Name] = s.transactions
 	}
-	s.transactions++
 }
 
 func baselineTransactionFilename(sequence int) string {

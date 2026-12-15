@@ -297,8 +297,8 @@ gmeter regression -suite -capture-baseline -config suite.json \
   -baseline-dir "$GMETER_BASELINES" -allow staging.example.com -json suite-capture.json
 ```
 
-For capture, give every check a unique, unused `baseline` name and omit `environment`. The preview
-reports `ready` or `blocked` with the combined scheduled cost and any
+For capture, give every check a unique, unused `baseline` name, omit `environment` at both levels, and
+omit top-level `expected_commit`. The preview reports `ready` or `blocked` with the combined scheduled cost and any
 per-workload blockers, without sending test traffic or reserving budget. Capture checks readiness again,
 charges the full scheduled cost against the shared budget, and runs workloads in config order.
 It stops when a workload's trial batch cannot be used and publishes the baselines together once every
@@ -338,6 +338,48 @@ The JSON verdict includes the overall outcome and each workload's result. The ga
 workloads pass. Any confirmed regression makes the suite regress. Preflight blockers or unresolved
 workloads yield an inconclusive result if there is no confirmed regression. A blocked preflight stops
 the entire suite before sending any requests.
+
+### Promote a known-good workload suite
+
+After a successful [suite capture](#gate-a-workload-suite), an operator can approve its full set of baselines
+for an environment. Pass the capture config with the explicit `baseline` name on each check. All of the
+named baselines must come from one complete capture transaction. A one-check suite can use a transaction
+that saved one baseline.
+
+```sh
+gmeter baseline promote -suite -config suite.json -environment staging \
+  -commit "$KNOWN_GOOD_SHA" -baseline-dir "$GMETER_BASELINES" -allow staging.example.com
+gmeter baseline show -suite -environment staging -baseline-dir "$GMETER_BASELINES"
+```
+
+Set `KNOWN_GOOD_SHA` to the full Git commit ID of the known-good deployment. The operator supplies this
+value. Promotion checks workload fingerprints, matching trial counts, trial evidence, target policy,
+and the check and suite caps without sending test traffic. Use the same policy flags and, for journeys,
+the same `-scenario-dir` as for regression preflight. Gmeter publishes the entire reference atomically
+as one file under `.refs/suites`, separate from the single-baseline references under `.refs`. The file
+contains the environment, commit, promotion time, and check-to-baseline mapping. Workload settings and
+request credentials are supplied by the caller and are absent from the reference.
+
+To use the approved suite for a candidate, remove `baseline` and `environment` from each check and set
+`"environment": "staging"` at the top level. Keep supplying the full set of check names and their
+workloads, trial counts, thresholds, and caps. Baselines are matched by name regardless of check order.
+An optional top-level `expected_commit` requires the operator-supplied full SHA to match at both
+preflight and execution. Re-captures of the same release may share that SHA. For example, with `jq`
+installed, generate a config pinned to the promoted commit.
+
+```sh
+jq --arg commit "$KNOWN_GOOD_SHA" '
+  .environment = "staging" | .expected_commit = $commit |
+  del(.checks[].check.baseline, .checks[].check.environment)
+' suite.json > suite-gate.json
+gmeter regression -suite -preflight -config suite-gate.json -baseline-dir "$GMETER_BASELINES" \
+  -allow staging.example.com
+gmeter regression -suite -config suite-gate.json -baseline-dir "$GMETER_BASELINES" \
+  -allow staging.example.com -json suite-verdict.json
+```
+
+Use `suite-gate.json` as `regression-config` with `regression-suite: "true"` in the GitHub Action.
+The preflight and verdict include the resolved `suite_reference` so you can see which baselines were used.
 
 ### Verify the regression gate on GitHub
 

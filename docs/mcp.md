@@ -53,6 +53,7 @@ container "loopback" is the container, not your machine, so to reach a service o
 | `save_baseline` | Saves a run under a stable name for comparisons across server restarts. |
 | `list_baselines` | Lists the saved baseline names with their source run IDs or trial counts. |
 | `get_baseline_reference` | Reads the baseline name, source commit, and promotion time for an environment. |
+| `get_suite_reference` | Reads an environment's promoted suite, including each check's baseline, the source commit, and the promotion time. |
 
 A run's full report, with its latency histograms, can be read as the resource `gmeter://runs/{run_id}`. Start Gmeter
 with `-run-dir DIR` to retain background reports across restarts, and `-baseline-dir DIR` to enable durable baselines. An agent can save
@@ -151,7 +152,7 @@ or `plan_regression_suite` for existing baselines.
 ### Capturing a suite's baselines
 
 Pass the [suite config](ci.md#gate-a-workload-suite) to `plan_suite_baselines`. Every check needs a distinct,
-unused `baseline` name. Omit `environment` from the capture config. The preview returns
+unused `baseline` name. Omit `environment` at both levels and omit top-level `expected_commit`. The preview returns
 `ready` or `blocked`, the combined scheduled cost and any per-workload blockers. It sends no test traffic
 and reserves no budget. When it returns `ready`, pass the same suite to `capture_suite_baselines` on a
 known-good deployment with `-baseline-dir` configured.
@@ -175,6 +176,21 @@ Preview returns `ready` or `blocked` without sending traffic or reserving budget
 every workload passes preflight and the whole suite fits both its own caps and the server's shared budget.
 Gmeter reserves the combined budget up front and runs workloads in config order. Every workload must pass
 for the suite to pass. A confirmed regression fails the suite. Other unresolved results make it inconclusive.
+
+### Using a promoted workload suite
+
+An operator can approve the baselines from one complete capture transaction with
+[`gmeter baseline promote -suite`](ci.md#promote-a-known-good-workload-suite). Use `get_suite_reference`
+with `{"environment": "staging"}` to read the current reference without test traffic. The reference
+includes the operator-supplied Git commit and the full check-to-baseline mapping. Workload settings and
+request credentials stay in the caller's config.
+
+For `plan_regression_suite` and `check_regression_suite`, set `"environment": "staging"` at the suite
+level and omit `baseline` and `environment` from every check. Supply the entire promoted set by check
+name in any order, with the usual workload, trial count, thresholds, and caps. Both tools report the
+resolved `suite_reference`. To require the same operator-supplied SHA when checking the suite, set the
+optional top-level `expected_commit` to `suite_reference.commit` from preflight or `commit` from lookup.
+Re-captures of the same release may share that SHA.
 
 ### Running in the background
 

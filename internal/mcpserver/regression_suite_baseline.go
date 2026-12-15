@@ -58,6 +58,17 @@ func (s *service) prepareSuiteBaselines(ctx context.Context, in RegressionSuiteI
 		Outcome: "ready", Summary: "Every workload is ready for baseline capture. No test traffic was sent.",
 		Reasons: []string{}, Checks: make([]SuiteBaselineCheckResult, 0, len(in.Checks)),
 	}
+	if in.Environment != "" || in.ExpectedCommit != "" {
+		out.Outcome, out.Summary = "blocked", "The suite baseline capture is blocked. No test traffic was sent."
+		out.Reasons = append(out.Reasons, "suite baseline capture requires omitting suite environment and expected_commit")
+		out.Budget, _, _ = s.budget.preview(loadCost{})
+		for _, check := range in.Checks {
+			out.Checks = append(out.Checks, SuiteBaselineCheckResult{
+				Name: check.Name, BaselineName: check.Check.Baseline, Outcome: "blocked", TrialCount: max(1, check.Check.Trials),
+			})
+		}
+		return out, nil, loadCost{}, nil
+	}
 	nameCounts := make(map[string]int, len(in.Checks))
 	for _, check := range in.Checks {
 		nameCounts[check.Check.Baseline]++

@@ -190,12 +190,12 @@ func (s *service) addTools(srv *mcp.Server) {
 	}, s.captureSuiteBaselines)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "plan_regression_suite", Title: "Preview a suite of regression checks",
-		Description: "Check every workload and the combined suite budget before sending any test traffic. Returns a readiness result for each workload.",
+		Description: "Check every workload and the combined suite budget without sending test traffic. Use a top-level environment to resolve the promoted suite by check name. Returns readiness for every workload.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(true)},
 	}, s.planRegressionSuite)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "check_regression_suite", Title: "Run a suite of regression checks",
-		Description: "Check named workloads sequentially within one shared request and time budget. Returns per-workload evidence and an overall verdict. Only a passed suite clears the gate.",
+		Description: "Check named workloads sequentially within one shared request and time budget. For a promoted suite, use the top-level environment and optionally pass preflight's suite_reference.commit as expected_commit. Only a passed suite clears the gate.",
 		Annotations: &mcp.ToolAnnotations{OpenWorldHint: ptr(true), DestructiveHint: ptr(false)},
 	}, s.checkRegressionSuite)
 	mcp.AddTool(srv, &mcp.Tool{
@@ -239,6 +239,12 @@ func (s *service) addTools(srv *mcp.Server) {
 		Description: "Read the saved baseline name, operator-supplied Git commit, and promotion time for an environment. Sends no test traffic.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, s.getBaselineReference)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "get_suite_reference",
+		Title:       "Read an environment's promoted regression suite",
+		Description: "Read the saved baseline for each check, the operator-supplied Git commit, and the promotion time for an environment. Sends no test traffic.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(false)},
+	}, s.getSuiteReference)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "list_baselines",
 		Title:       "List saved baselines",

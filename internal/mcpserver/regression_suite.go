@@ -16,6 +16,8 @@ type RegressionSuiteInput struct {
 	Checks          []RegressionSuiteCheck `json:"checks" jsonschema:"one to ten named regression checks, run in order"`
 	MaxRequestUnits int64                  `json:"max_request_units" jsonschema:"maximum scheduled request units for the whole suite"`
 	MaxLoadDuration string                 `json:"max_load_duration" jsonschema:"maximum scheduled load time for the whole suite, such as 30s"`
+	Environment     string                 `json:"environment,omitempty" jsonschema:"use the suite baselines promoted for this environment; omit baseline and environment within each check"`
+	ExpectedCommit  string                 `json:"expected_commit,omitempty" jsonschema:"optional full Git commit ID that the suite promotion must match"`
 }
 
 type RegressionSuiteCheck struct {
@@ -31,6 +33,7 @@ type RegressionSuiteResult struct {
 	LoadSeconds  *float64                     `json:"load_seconds,omitempty"`
 	Budget       BudgetStatus                 `json:"budget" jsonschema:"shared budget at preflight, before suite admission"`
 	Checks       []RegressionSuiteCheckResult `json:"checks"`
+	Reference    *SuiteReference              `json:"suite_reference,omitempty"`
 }
 
 type RegressionSuiteCheckResult struct {
@@ -71,10 +74,30 @@ func (s *service) prepareRegressionSuite(ctx context.Context, in RegressionSuite
 		Outcome: "ready", Summary: "Every workload is ready. No test traffic was sent.",
 		Reasons: []string{}, Checks: make([]RegressionSuiteCheckResult, 0, len(in.Checks)),
 	}
+	reference, baselines, err := s.resolveSuiteBaselines(in)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return RegressionSuiteResult{}, nil, loadCost{}, ctxErr
+	}
+	out.Reference = reference
+	if err != nil {
+		out.Outcome, out.Summary = "blocked", "The suite is blocked. No test traffic was sent."
+		out.Reasons = append(out.Reasons, err.Error())
+		out.Budget, _, _ = s.budget.preview(loadCost{})
+		for _, check := range in.Checks {
+			out.Checks = append(out.Checks, RegressionSuiteCheckResult{
+				Name: check.Name, Outcome: "blocked", TrialCount: max(1, check.Check.Trials),
+			})
+		}
+		return out, nil, loadCost{}, nil
+	}
 	prepared := make([]preparedRegressionCheck, 0, len(in.Checks))
 	var cost regressionSuiteCost
 	for _, check := range in.Checks {
-		p, err := s.prepareRegressionCheck(ctx, check.Check)
+		cfg := check.Check
+		if reference != nil {
+			cfg.Baseline = baselines[check.Name]
+		}
+		p, err := s.prepareRegressionCheck(ctx, cfg)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return RegressionSuiteResult{}, nil, loadCost{}, ctxErr
 		}
@@ -107,6 +130,54 @@ func (s *service) prepareRegressionSuite(ctx context.Context, in RegressionSuite
 		out.Outcome, out.Summary = "blocked", "The suite is blocked. No test traffic was sent."
 	}
 	return out, prepared, cost.total, nil
+}
+
+// Resolve the promotion once so every workload uses the same release snapshot.
+func (s *service) resolveSuiteBaselines(in RegressionSuiteInput) (*SuiteReference, map[string]string, error) {
+	if in.ExpectedCommit != "" {
+		if in.Environment == "" {
+			return nil, nil, fmt.Errorf("suite expected_commit requires a suite environment")
+		}
+		if !fullCommitID(in.ExpectedCommit) {
+			return nil, nil, fmt.Errorf("suite expected_commit must be the full 40- or 64-character hexadecimal Git commit ID")
+		}
+	}
+	if in.Environment == "" {
+		return nil, nil, nil
+	}
+	for _, check := range in.Checks {
+		if check.Check.Baseline != "" || check.Check.Environment != "" {
+			return nil, nil, fmt.Errorf("check %q must omit baseline and environment when a suite environment is set", check.Name)
+		}
+	}
+	ref, err := s.baselines.getSuiteReference(in.Environment)
+	if err != nil {
+		return nil, nil, err
+	}
+	if in.ExpectedCommit != "" && !strings.EqualFold(in.ExpectedCommit, ref.Commit) {
+		return &ref, nil, fmt.Errorf("suite promotion for environment %q has commit %s, expected %s", in.Environment, ref.Commit, in.ExpectedCommit)
+	}
+	baselines := make(map[string]string, len(ref.Checks))
+	for _, check := range ref.Checks {
+		baselines[check.Name] = check.Baseline
+	}
+	requested := make(map[string]bool, len(in.Checks))
+	var unpromoted, missing []string
+	for _, check := range in.Checks {
+		requested[check.Name] = true
+		if _, ok := baselines[check.Name]; !ok {
+			unpromoted = append(unpromoted, check.Name)
+		}
+	}
+	for _, check := range ref.Checks {
+		if !requested[check.Name] {
+			missing = append(missing, check.Name)
+		}
+	}
+	if len(unpromoted) > 0 || len(missing) > 0 {
+		return &ref, nil, fmt.Errorf("suite check names do not match the promotion for environment %q (unpromoted checks %q, missing promoted checks %q)", in.Environment, unpromoted, missing)
+	}
+	return &ref, baselines, nil
 }
 
 type regressionSuiteCost struct {

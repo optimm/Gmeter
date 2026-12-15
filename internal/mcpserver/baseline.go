@@ -72,15 +72,16 @@ func (b savedBaseline) valid() bool {
 }
 
 type baselineStore struct {
-	dir          string
-	mu           sync.Mutex
-	all          map[string]savedBaseline
-	err          error
-	transactions int
+	dir            string
+	mu             sync.Mutex
+	all            map[string]savedBaseline
+	err            error
+	transactions   int
+	transactionFor map[string]int
 }
 
 func newBaselineStore(dir string) *baselineStore {
-	s := &baselineStore{dir: dir, all: map[string]savedBaseline{}}
+	s := &baselineStore{dir: dir, all: map[string]savedBaseline{}, transactionFor: map[string]int{}}
 	if dir == "" {
 		return s
 	}

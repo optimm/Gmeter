@@ -28,7 +28,7 @@ type BaselineReference struct {
 }
 
 type BaselineReferenceInput struct {
-	Environment string `json:"environment" jsonschema:"the environment whose current baseline you want, such as staging"`
+	Environment string `json:"environment" jsonschema:"the environment whose current reference you want, such as staging"`
 }
 
 // PromoteBaseline points an environment at a saved known-good baseline.
@@ -51,23 +51,8 @@ func PromoteBaseline(ctx context.Context, dir string, in BaselinePromotionInput)
 	if _, err := readWorkloadKey(filepath.Join(store.dir, workloadKeyFile)); err != nil {
 		return BaselineReference{}, fmt.Errorf("read baseline workload key: %w", err)
 	}
-	reports := base.reports()
-	fingerprint := reports[0].Summary.Run.WorkloadFingerprint
-	for _, run := range reports {
-		issues := captureBaselineIssues(run.Summary)
-		if run.Summary.Run.WorkloadFingerprint != fingerprint {
-			issues = append(issues, "workload fingerprints differ across baseline trials")
-		}
-		comparison, err := compareReports(run.Summary, run.Summary, CompareInput{})
-		if err != nil {
-			return BaselineReference{}, fmt.Errorf("validate baseline trial %q: %w", run.RunID, err)
-		}
-		if len(issues) == 0 && !comparison.Pass {
-			issues = comparison.Reasons
-		}
-		if len(issues) > 0 {
-			return BaselineReference{}, fmt.Errorf("baseline trial %q is ineligible for promotion: %s", run.RunID, strings.Join(issues, ". "))
-		}
+	if err := validateBaselinePromotion(base); err != nil {
+		return BaselineReference{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		return BaselineReference{}, err
@@ -88,6 +73,28 @@ func PromoteBaseline(ctx context.Context, dir string, in BaselinePromotionInput)
 		return BaselineReference{}, fmt.Errorf("promote baseline for %q: %w", in.Environment, err)
 	}
 	return ref, nil
+}
+
+func validateBaselinePromotion(base savedBaseline) error {
+	reports := base.reports()
+	fingerprint := reports[0].Summary.Run.WorkloadFingerprint
+	for _, run := range reports {
+		issues := captureBaselineIssues(run.Summary)
+		if run.Summary.Run.WorkloadFingerprint != fingerprint {
+			issues = append(issues, "workload fingerprints differ across baseline trials")
+		}
+		comparison, err := compareReports(run.Summary, run.Summary, CompareInput{})
+		if err != nil {
+			return fmt.Errorf("validate baseline trial %q: %w", run.RunID, err)
+		}
+		if len(issues) == 0 && !comparison.Pass {
+			issues = comparison.Reasons
+		}
+		if len(issues) > 0 {
+			return fmt.Errorf("baseline trial %q is ineligible for promotion: %s", run.RunID, strings.Join(issues, ". "))
+		}
+	}
+	return nil
 }
 
 // GetBaselineReference reads the current promotion for a CLI caller.

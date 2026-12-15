@@ -127,7 +127,7 @@ func DraftOpenAPISuite(ctx context.Context, in OpenAPISuiteInput) (OpenAPISuiteD
 		MaxLoadDuration: (cost.duration * time.Duration(trials*n)).String(),
 	}
 	out = OpenAPISuiteDraft{
-		Outcome: "drafted", Summary: "Review the draft, then preflight the suite with saved baselines.",
+		Outcome: "drafted", Summary: "Review the draft, then preview baseline capture for new names or preview regression checks with saved baselines.",
 		RequestUnits: suite.MaxRequestUnits, LoadSeconds: (cost.duration * time.Duration(trials*n)).Seconds(),
 	}
 	routes, duplicateIDs, err := spec.routes(ctx)

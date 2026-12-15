@@ -44,7 +44,7 @@ func TestMCPServesTheToolsOverStdio(t *testing.T) {
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
 	}
-	if got := strings.Join(names, ","); got != "cancel_run,capture_regression_baseline,check_regression,check_regression_suite,check_slo,compare_runs,draft_openapi_suite,explain_run,find_capacity,get_baseline_reference,get_run,list_baselines,load_test,plan_regression,plan_regression_suite,plan_test,run_plan,save_baseline,start_run" {
+	if got := strings.Join(names, ","); got != "cancel_run,capture_regression_baseline,capture_suite_baselines,check_regression,check_regression_suite,check_slo,compare_runs,draft_openapi_suite,explain_run,find_capacity,get_baseline_reference,get_run,list_baselines,load_test,plan_regression,plan_regression_suite,plan_suite_baselines,plan_test,run_plan,save_baseline,start_run" {
 		t.Errorf("tools = %s", got)
 	}
 }

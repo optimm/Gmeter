@@ -36,7 +36,7 @@ Regression gate mode reads the URL, workload, trial count, and thresholds from i
 | `endpoint-threshold` | empty | Percent by which a replay endpoint's p99 may rise before it fails; needs replay runs with an endpoint breakdown. |
 | `regression-config` | empty | Path to the [regression JSON config](mcp.md#reusing-a-regression-check). Selects regression gate mode. |
 | `regression-suite` | `false` | Set to `true` when `regression-config` is a suite. |
-| `baseline-dir` | empty | Private directory containing the named baseline and its `.workload-key`. Required in regression gate mode. |
+| `baseline-dir` | empty | Private directory containing the saved baselines and accompanying hidden files. Required in regression gate mode. |
 | `allow` | empty | Comma-separated list of approved hosts or ranges outside loopback for regression gate mode. |
 | `scenario-dir` | empty | Directory of named journey scenarios referenced by the regression config. |
 | `output` | `gmeter-report.json` | Path to the JSON report or verdict to write and upload. Keep it outside the baseline directory. |
@@ -180,16 +180,16 @@ config and inject them into the payload in CI.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | The gate passed, or capture saved a baseline. |
+| 0 | The gate passed, capture saved the baselines, or a preview is ready. |
 | 1 | Regressed. Every comparison exceeded a configured threshold. |
-| 2 | Command error, such as invalid config, target policy refusal, a duplicate baseline name, or an output error. |
-| 3 | Inconclusive. Comparisons disagreed or the evidence could not support a verdict or a new baseline. |
+| 2 | Command error, such as invalid config, an output error, or an existing baseline name during single-workload capture. |
+| 3 | Blocked preview or inconclusive run. The result includes the blockers or explains why the evidence could not support a verdict or a new baseline. |
 
 The command writes JSON to stdout by default. Use `-json` to write a CI artifact outside the baseline directory.
 Capture returns `outcome: "captured"` with the new baseline's identity or `outcome: "inconclusive"` with the reasons
 it was rejected. Repeated checks include evidence for each trial and its comparison against each baseline trial.
 Single-trial results include measured evidence and a suggested next step.
-Command errors are reported on stderr. If writing the capture result fails, the baseline may already have been saved.
+Command errors are reported on stderr. If writing the capture result fails, the baselines may already have been saved.
 
 ### Promote a known-good baseline
 
@@ -227,20 +227,17 @@ Use a local OpenAPI 3.0 or 3.1 YAML or JSON document and select up to ten GET or
 ```
 
 Inspect the draft and its estimated request count and scheduled time. Once the draft is complete, export
-its suite config and use the [suite preflight](#gate-a-workload-suite).
+its suite config. For new baselines, use the [suite capture preview](#gate-a-workload-suite).
 
 ```sh
 gmeter draft-suite -openapi openapi.yaml -config draft.json
 gmeter draft-suite -openapi openapi.yaml -config draft.json -suite-only > suite.json
-gmeter regression -suite -preflight -config suite.json -baseline-dir "$GMETER_BASELINES" \
-  -allow staging.example.com
 ```
 
 The default profile is five requests per second for two seconds with one worker and one trial per
 operation. Set `rate`, `duration`, `workers` or `trials` in the draft settings to override it.
 Gmeter sets each check's caps and the suite caps from the schedule. Each operation needs a `baseline`
-name or a promoted `environment`. Capture the baseline on a known-good deployment using the generated
-check's workload and trial count if it has yet to be saved.
+name or a promoted `environment`. For suite capture, set a new, distinct `baseline` name on every operation.
 
 The draft accepts scalar path and query values and request headers, including a `Cookie` header if
 needed. It flags missing required parameters and authentication inputs. It checks the presence of auth
@@ -256,9 +253,9 @@ issues go to stderr and stdout stays empty.
 
 Use a [draft from your OpenAPI spec](#draft-a-workload-suite-from-openapi) or write a suite config by hand.
 
-A suite runs one to ten named workloads in order. Capture each baseline on the known-good deployment
-using that workload's individual `check` config. Keep the same workload settings when checking the candidate.
-The suite caps cover every workload and all of its trials. For example, save this as `ci/suite.json`:
+A suite runs one to ten named workloads in order. The suite caps cover every workload and all of its trials.
+Keep the same workload settings when capturing baselines on the known-good deployment and checking the candidate.
+For example, save the following config as `suite.json`.
 
 ```json
 {
@@ -291,20 +288,45 @@ The suite caps cover every workload and all of its trials. For example, save thi
 }
 ```
 
-Preview the entire suite locally with no test traffic:
+On the known-good deployment, preview the capture, then run it once the preview reports `ready`.
 
 ```sh
-gmeter regression -suite -preflight -config ci/suite.json -baseline-dir "$GMETER_BASELINES" \
-  -allow staging.example.com
+gmeter regression -suite -capture-baseline -preflight -config suite.json \
+  -baseline-dir "$GMETER_BASELINES" -allow staging.example.com
+gmeter regression -suite -capture-baseline -config suite.json \
+  -baseline-dir "$GMETER_BASELINES" -allow staging.example.com -json suite-capture.json
 ```
 
-To run locally, omit `-preflight`. To run the same suite in a pull request job after deploying the candidate:
+For capture, give every check a unique, unused `baseline` name and omit `environment`. The preview
+reports `ready` or `blocked` with the combined scheduled cost and any
+per-workload blockers, without sending test traffic or reserving budget. Capture checks readiness again,
+charges the full scheduled cost against the shared budget, and runs workloads in config order.
+It stops when a workload's trial batch cannot be used and publishes the baselines together once every
+batch is usable. The result reports `captured` or `inconclusive`, with the outcomes and available evidence
+for each workload.
+If a name is repeated in the suite or already exists, preview reports `blocked` and capture reports
+`inconclusive`, both with exit code 3.
+
+Back up or transfer the entire private baseline directory, including hidden contents such as `.workload-key`,
+`.transactions`, and `.refs` when present. Use a Gmeter release that supports suite capture to read the new
+baselines. That release also reads baseline files saved by earlier versions.
+
+On the candidate deployment, preview the checks, then run the suite once the preview reports `ready`.
+
+```sh
+gmeter regression -suite -preflight -config suite.json -baseline-dir "$GMETER_BASELINES" \
+  -allow staging.example.com
+gmeter regression -suite -config suite.json -baseline-dir "$GMETER_BASELINES" \
+  -allow staging.example.com -json suite-verdict.json
+```
+
+To run the same suite in a pull request job after deploying the candidate, use the action.
 
 ```yaml
 - name: Run the performance suite
   uses: optimm/Gmeter@vX.Y.Z # a tag that includes workload suites
   with:
-    regression-config: ci/suite.json
+    regression-config: suite.json
     regression-suite: "true"
     baseline-dir: ${{ runner.temp }}/gmeter-baselines
     allow: staging.example.com

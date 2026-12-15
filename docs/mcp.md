@@ -45,6 +45,8 @@ container "loopback" is the container, not your machine, so to reach a service o
 | `plan_regression` | Checks the saved baseline, workload, trial count, target policy, and full batch budget without sending test traffic. |
 | `check_regression` | Runs the same workload against a named baseline and returns one regression verdict with evidence from each trial. |
 | `draft_openapi_suite` | Drafts a suite for selected OpenAPI operations, estimates its traffic and lists missing inputs. |
+| `plan_suite_baselines` | Previews capture for every workload, checks the new baseline names and shows the combined cost without test traffic. |
+| `capture_suite_baselines` | Runs a suite on a known-good deployment and publishes all its new baselines together once every trial is usable. |
 | `plan_regression_suite` | Checks readiness for all workloads in a suite and previews their combined cost. |
 | `check_regression_suite` | Runs a suite sequentially under one budget and reports both the overall verdict and each workload's result. |
 | `compare_runs` | Compares matching workloads and returns `passed`, `regressed`, or `inconclusive` for corrected p99 and an optional error rate threshold. |
@@ -143,8 +145,25 @@ and supply the staging base URL. Gmeter uses that URL and reads the supplied doc
 
 Read `request_units` and `load_seconds` to see the estimated cost across the selected operations and trials.
 If the response says `needs_input`, review each operation's `issues` and supply the missing values. A
-`drafted` response includes a `suite` object. Review it, then pass that object to `plan_regression_suite`
-to verify the target policy, existing baselines and shared budget before running anything.
+`drafted` response includes a `suite` object. Review it, then use `plan_suite_baselines` for new baselines
+or `plan_regression_suite` for existing baselines.
+
+### Capturing a suite's baselines
+
+Pass the [suite config](ci.md#gate-a-workload-suite) to `plan_suite_baselines`. Every check needs a distinct,
+unused `baseline` name. Omit `environment` from the capture config. The preview returns
+`ready` or `blocked`, the combined scheduled cost and any per-workload blockers. It sends no test traffic
+and reserves no budget. When it returns `ready`, pass the same suite to `capture_suite_baselines` on a
+known-good deployment with `-baseline-dir` configured.
+
+Capture checks readiness and reserves the combined budget up front. It runs workloads in config order,
+stops at the first unusable trial batch, and publishes all the baselines together once every batch is usable.
+The result returns `captured` or `inconclusive` with each workload's outcome and available trial evidence.
+`not_saved` means the workload produced usable evidence and the suite did not publish it. `not_run`
+means the workload never started.
+On the candidate deployment, use `plan_regression_suite` and then `check_regression_suite` with the same
+suite. Keep the full private baseline directory available to both deployments, including hidden contents
+such as `.workload-key` and `.transactions`.
 
 ### Running a workload suite
 

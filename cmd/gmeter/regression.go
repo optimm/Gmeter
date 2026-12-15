@@ -22,8 +22,8 @@ func runRegression(ctx context.Context, args []string, stdout, stderr io.Writer)
 	fs.StringVar(&opts.ScenarioDir, "scenario-dir", "", "directory of named journey scenarios")
 	configPath := fs.String("config", "", "file containing a regression check or suite JSON config (required)")
 	suiteMode := fs.Bool("suite", false, "use a config with multiple named workloads")
-	capture := fs.Bool("capture-baseline", false, "capture a new named baseline on a known-good deployment")
-	preflight := fs.Bool("preflight", false, "check regression readiness without sending test traffic")
+	capture := fs.Bool("capture-baseline", false, "capture new named baselines on a known-good deployment")
+	preflight := fs.Bool("preflight", false, "preview a regression check or suite capture without sending test traffic")
 	jsonPath := fs.String("json", "-", "where to write the JSON result (outside -baseline-dir, or - for stdout)")
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: gmeter regression -config FILE -baseline-dir DIR [flags]")
@@ -40,12 +40,8 @@ func runRegression(ctx context.Context, args []string, stdout, stderr io.Writer)
 		fs.Usage()
 		return 2
 	}
-	if *capture && *preflight {
+	if *capture && *preflight && !*suiteMode {
 		fmt.Fprintln(stderr, "gmeter regression: use either -capture-baseline or -preflight")
-		return 2
-	}
-	if *capture && *suiteMode {
-		fmt.Fprintln(stderr, "gmeter regression: capture each suite baseline using its individual check config")
 		return 2
 	}
 	if err := opts.Policy.Validate(); err != nil {
@@ -74,6 +70,12 @@ func runRegression(ctx context.Context, args []string, stdout, stderr io.Writer)
 	var outcome string
 	var err error
 	switch {
+	case *suiteMode && *capture && *preflight:
+		out, planErr := mcpserver.PlanSuiteBaselines(ctx, opts, suite)
+		result, outcome, err = out, out.Outcome, planErr
+	case *suiteMode && *capture:
+		out, captureErr := mcpserver.CaptureSuiteBaselines(ctx, opts, suite)
+		result, outcome, err = out, out.Outcome, captureErr
 	case *suiteMode && *preflight:
 		out, planErr := mcpserver.PlanRegressionSuite(ctx, opts, suite)
 		result, outcome, err = out, out.Outcome, planErr
@@ -128,13 +130,34 @@ func checkRegressionOutput(path, baselineDir string) error {
 		return fmt.Errorf("JSON output parent %q must be a directory", dir)
 	}
 	store, err := os.Stat(baselineDir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	if err == nil && os.SameFile(outputDir, store) {
-		return fmt.Errorf("-json must be outside -baseline-dir")
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return err
 	}
-	return nil
+	dir, err = filepath.EvalSymlinks(dir)
+	if err != nil {
+		return fmt.Errorf("resolve JSON output directory: %w", err)
+	}
+	for {
+		if os.SameFile(outputDir, store) {
+			return fmt.Errorf("-json must be outside -baseline-dir")
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil
+		}
+		outputDir, err = os.Stat(parent)
+		if err != nil {
+			return fmt.Errorf("open JSON output ancestor: %w", err)
+		}
+		dir = parent
+	}
 }
 
 func writeRegressionResult(path string, stdout io.Writer, result any) error {

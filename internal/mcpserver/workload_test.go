@@ -28,7 +28,7 @@ func TestWorkloadFingerprintSurvivesRestartWithoutStoringRequestSecrets(t *testi
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, baselineFilename("main")))
+	raw, err := os.ReadFile(filepath.Join(dir, baselineTransactionsDir, baselineTransactionFilename(1)))
 	if err != nil {
 		t.Fatal(err)
 	}

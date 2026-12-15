@@ -86,11 +86,27 @@ func (s *service) captureRegressionBaseline(ctx context.Context, req *mcp.CallTo
 	if len(runs) == 0 && err != nil {
 		return nil, BaselineCaptureResult{}, err
 	}
+	out := baselineCaptureEvidence(in.Baseline, batch, runs)
+	if out.Outcome != "accepted" {
+		return nil, out, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, BaselineCaptureResult{}, err
+	}
+	info, err := s.baselines.saveTrials(in.Baseline, runs)
+	if err != nil {
+		return nil, BaselineCaptureResult{}, err
+	}
+	out.markSaved(info)
+	return nil, out, nil
+}
+
+func baselineCaptureEvidence(name string, batch regressionBatch, runs []regressionRun) BaselineCaptureResult {
 	out := BaselineCaptureResult{
-		BaselineName: in.Baseline, RequestUnits: batch.cost.requests, LoadSeconds: batch.cost.duration.Seconds(),
+		BaselineName: name, RequestUnits: batch.cost.requests, LoadSeconds: batch.cost.duration.Seconds(),
 		Reasons: []string{},
 	}
-	if batch.trials == 1 {
+	if batch.trials == 1 && len(runs) == 1 {
 		run := runs[0]
 		explanation := run.explanation()
 		explanation.diagnose(run.Summary, false)
@@ -98,10 +114,12 @@ func (s *service) captureRegressionBaseline(ctx context.Context, req *mcp.CallTo
 		out.Reasons = append(out.Reasons, captureBaselineIssues(run.Summary)...)
 		if len(out.Reasons) > 0 {
 			out.Outcome, out.Summary = "inconclusive", "The run could not be used as a baseline."
-			return nil, out, nil
+			return out
 		}
 	} else {
-		out.TrialCount = batch.trials
+		if batch.trials > 1 {
+			out.TrialCount = batch.trials
+		}
 		for _, run := range runs {
 			trial := run.trialResult()
 			trial.Outcome, trial.Reasons = "accepted", captureBaselineIssues(run.Summary)
@@ -116,18 +134,15 @@ func (s *service) captureRegressionBaseline(ctx context.Context, req *mcp.CallTo
 		}
 		if len(out.Reasons) > 0 {
 			out.Outcome, out.Summary = "inconclusive", "The batch could not be used as a baseline."
-			return nil, out, nil
+			return out
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, BaselineCaptureResult{}, err
-	}
-	info, err := s.baselines.saveTrials(in.Baseline, runs)
-	if err != nil {
-		return nil, BaselineCaptureResult{}, err
-	}
+	out.Outcome, out.Summary = "accepted", "The trial evidence met baseline requirements."
+	return out
+}
+
+func (out *BaselineCaptureResult) markSaved(info BaselineInfo) {
 	out.Outcome, out.Summary, out.Baseline = "captured", fmt.Sprintf("Saved baseline %q.", info.Name), &info
-	return nil, out, nil
 }
 
 func captureBaselineIssues(summary report.Summary) []string {

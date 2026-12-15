@@ -72,10 +72,11 @@ func (b savedBaseline) valid() bool {
 }
 
 type baselineStore struct {
-	dir string
-	mu  sync.Mutex
-	all map[string]savedBaseline
-	err error
+	dir          string
+	mu           sync.Mutex
+	all          map[string]savedBaseline
+	err          error
+	transactions int
 }
 
 func newBaselineStore(dir string) *baselineStore {
@@ -128,11 +129,11 @@ func baselineFilename(name string) string {
 func (s *baselineStore) list() ([]BaselineInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.available(); err != nil {
+	if err := s.checkDurable(); err != nil {
 		return nil, err
 	}
-	if s.dir == "" {
-		return nil, fmt.Errorf("durable baselines are disabled; start Gmeter with -baseline-dir DIR")
+	if err := s.refreshTransactions(); err != nil {
+		return nil, err
 	}
 	items := make([]BaselineInfo, 0, len(s.all))
 	for _, b := range s.all {
@@ -151,11 +152,14 @@ func (s *baselineStore) get(name string) (savedBaseline, bool, error) {
 	if s.dir == "" {
 		return savedBaseline{}, false, nil
 	}
+	if err := s.refreshTransactions(); err != nil {
+		return savedBaseline{}, false, err
+	}
 	b, ok := s.all[name]
 	if ok || !baselineNamePattern.MatchString(name) {
 		return b, ok, nil
 	}
-	// A separate CLI process may have captured the baseline since startup.
+	// An older CLI may still publish an individual baseline file.
 	b, err := readSavedBaseline(filepath.Join(s.dir, baselineFilename(name)))
 	if errors.Is(err, os.ErrNotExist) {
 		return savedBaseline{}, false, nil
@@ -172,59 +176,59 @@ func (s *baselineStore) save(name, runID string, summary report.Summary) (Baseli
 }
 
 func (s *baselineStore) saveTrials(name string, trials []regressionRun) (BaselineInfo, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.validateNewName(name); err != nil {
+	items, err := s.saveSuite(context.Background(), []string{name}, [][]regressionRun{trials})
+	if err != nil {
 		return BaselineInfo{}, err
 	}
-	item := savedBaseline{BaselineInfo: BaselineInfo{Name: name, CreatedAt: time.Now().UTC()}}
-	if len(trials) == 1 {
-		item.RunID, item.Summary = trials[0].RunID, trials[0].Summary
-	} else {
-		item.TrialCount, item.Trials = len(trials), trials
-	}
-	if !item.valid() {
-		return BaselineInfo{}, fmt.Errorf("invalid run reports for baseline %q", name)
-	}
-	data, err := json.MarshalIndent(item, "", "  ")
-	if err != nil {
-		return BaselineInfo{}, fmt.Errorf("encode baseline %q: %w", name, err)
-	}
-	if err := os.MkdirAll(s.dir, 0700); err != nil {
-		return BaselineInfo{}, fmt.Errorf("create baseline directory %q: %w", s.dir, err)
-	}
-	path := filepath.Join(s.dir, baselineFilename(name))
-	if err := publishPrivateFile(s.dir, path, data); err != nil {
-		if os.IsExist(err) {
-			return BaselineInfo{}, fmt.Errorf("baseline %q already exists; choose another name", name)
-		}
-		return BaselineInfo{}, fmt.Errorf("save baseline %q: %w", name, err)
-	}
-	s.all[name] = item
-	return item.BaselineInfo, nil
+	return items[0], nil
 }
 
 func (s *baselineStore) checkNewName(name string) error {
+	if err := validateBaselineName(name); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.validateNewName(name)
+	if err := s.checkDurable(); err != nil {
+		return err
+	}
+	if err := s.refreshTransactions(); err != nil {
+		return err
+	}
+	return s.checkUnusedName(name)
 }
 
-// validateNewName requires s.mu to be held. Publication also checks for other processes.
-func (s *baselineStore) validateNewName(name string) error {
+func validateBaselineName(name string) error {
 	if !baselineNamePattern.MatchString(name) {
 		return fmt.Errorf("baseline name must start with a letter or number and contain only letters, numbers, dots, underscores or hyphens, up to 64 characters")
 	}
+	return nil
+}
+
+func (s *baselineStore) checkDurable() error {
 	if err := s.available(); err != nil {
 		return err
 	}
 	if s.dir == "" {
 		return fmt.Errorf("durable baselines are disabled; start Gmeter with -baseline-dir DIR")
 	}
+	return nil
+}
+
+// checkUnusedName requires s.mu to be held and the transactions to be current.
+func (s *baselineStore) checkUnusedName(name string) error {
 	if _, exists := s.all[name]; exists {
 		return fmt.Errorf("baseline %q already exists; choose another name", name)
 	}
-	return nil
+	path := filepath.Join(s.dir, baselineFilename(name))
+	_, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check saved baseline %q: %w", path, err)
+	}
+	return fmt.Errorf("baseline %q already exists; choose another name", name)
 }
 
 // publishPrivateFile publishes a complete owner-only file without replacing

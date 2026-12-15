@@ -175,9 +175,19 @@ func (s *service) addTools(srv *mcp.Server) {
 	}, s.checkRegression)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "draft_openapi_suite", Title: "Draft a regression suite from an OpenAPI spec",
-		Description: "Use supplied OpenAPI YAML or JSON, an explicit staging base URL, and selected GET or HEAD operation IDs to draft a bounded suite. Returns scheduled request and time estimates and missing inputs. Review the suite and run plan_regression_suite separately. Drafting uses no network and sends no load.",
+		Description: "Use supplied OpenAPI YAML or JSON, an explicit staging base URL, and selected GET or HEAD operation IDs to draft a bounded suite. Returns scheduled request and time estimates and missing inputs. Review the suite and use plan_suite_baselines for new baselines or plan_regression_suite for existing baselines. Drafting uses no network and sends no load.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(false)},
 	}, draftOpenAPISuite)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "plan_suite_baselines", Title: "Preview baseline capture for a regression suite",
+		Description: "Validate every workload, new explicit baseline name, trial count, and the combined budget before capturing on a known-good deployment. Reports readiness and costs without sending test traffic or reserving budget. Requires -baseline-dir.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(true)},
+	}, s.planSuiteBaselines)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "capture_suite_baselines", Title: "Capture all baselines for a regression suite",
+		Description: "Run the suite on a known-good deployment. Uses the same input as plan_suite_baselines. Charges the combined budget before running workloads sequentially and publishes the new named baselines together if every trial is usable. Requires -baseline-dir.",
+		Annotations: &mcp.ToolAnnotations{OpenWorldHint: ptr(true), DestructiveHint: ptr(false)},
+	}, s.captureSuiteBaselines)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "plan_regression_suite", Title: "Preview a suite of regression checks",
 		Description: "Check every workload and the combined suite budget before sending any test traffic. Returns a readiness result for each workload.",

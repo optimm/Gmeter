@@ -72,8 +72,7 @@ func (s *service) prepareRegressionSuite(ctx context.Context, in RegressionSuite
 		Reasons: []string{}, Checks: make([]RegressionSuiteCheckResult, 0, len(in.Checks)),
 	}
 	prepared := make([]preparedRegressionCheck, 0, len(in.Checks))
-	var cost loadCost
-	allCostsKnown := true
+	var cost regressionSuiteCost
 	for _, check := range in.Checks {
 		p, err := s.prepareRegressionCheck(ctx, check.Check)
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -89,17 +88,9 @@ func (s *service) prepareRegressionSuite(ctx context.Context, in RegressionSuite
 		if p.baseline.Name != "" {
 			item.Baseline = &p.baseline.BaselineInfo
 		}
-		batch := p.batch
-		if batch.trials == 0 {
-			allCostsKnown = false
-		} else {
-			item.RequestUnits = ptr(batch.cost.requests)
-			item.LoadSeconds = ptr(batch.cost.duration.Seconds())
-			if batch.cost.requests > math.MaxInt64-cost.requests || batch.cost.duration > time.Duration(math.MaxInt64)-cost.duration {
-				return RegressionSuiteResult{}, nil, loadCost{}, fmt.Errorf("the scheduled regression suite is too large to estimate")
-			}
-			cost.requests += batch.cost.requests
-			cost.duration += batch.cost.duration
+		item.RequestUnits, item.LoadSeconds, err = cost.add(p.batch)
+		if err != nil {
+			return RegressionSuiteResult{}, nil, loadCost{}, err
 		}
 		if len(item.Reasons) > 0 {
 			item.Outcome = "blocked"
@@ -109,26 +100,54 @@ func (s *service) prepareRegressionSuite(ctx context.Context, in RegressionSuite
 		prepared = append(prepared, p)
 	}
 
-	if allCostsKnown {
-		out.RequestUnits = ptr(cost.requests)
-		out.LoadSeconds = ptr(cost.duration.Seconds())
-	}
-	if cost.requests > in.MaxRequestUnits || cost.duration > maxDuration {
-		out.Reasons = append(out.Reasons, fmt.Sprintf("estimated workload costs total %d request units and %v of scheduled load, above the suite limits of %d request units and %v",
-			cost.requests, cost.duration, in.MaxRequestUnits, maxDuration))
-	}
-	budget, costErr, slotErr := s.budget.preview(cost)
-	out.Budget = budget
-	if costErr != nil {
-		out.Reasons = append(out.Reasons, costErr.Error())
-	}
-	if slotErr != nil {
-		out.Reasons = append(out.Reasons, slotErr.Error())
-	}
+	out.RequestUnits, out.LoadSeconds = cost.estimate()
+	budget, reasons := s.previewSuiteBudget(cost.total, in.MaxRequestUnits, maxDuration)
+	out.Budget, out.Reasons = budget, append(out.Reasons, reasons...)
 	if out.Outcome == "blocked" || len(out.Reasons) > 0 {
 		out.Outcome, out.Summary = "blocked", "The suite is blocked. No test traffic was sent."
 	}
-	return out, prepared, cost, nil
+	return out, prepared, cost.total, nil
+}
+
+type regressionSuiteCost struct {
+	total      loadCost
+	incomplete bool
+}
+
+func (c *regressionSuiteCost) add(batch regressionBatch) (*int64, *float64, error) {
+	if batch.trials == 0 {
+		c.incomplete = true
+		return nil, nil, nil
+	}
+	if batch.cost.requests > math.MaxInt64-c.total.requests || batch.cost.duration > time.Duration(math.MaxInt64)-c.total.duration {
+		return nil, nil, fmt.Errorf("the scheduled regression suite is too large to estimate")
+	}
+	c.total.requests += batch.cost.requests
+	c.total.duration += batch.cost.duration
+	return ptr(batch.cost.requests), ptr(batch.cost.duration.Seconds()), nil
+}
+
+func (c regressionSuiteCost) estimate() (*int64, *float64) {
+	if c.incomplete {
+		return nil, nil
+	}
+	return ptr(c.total.requests), ptr(c.total.duration.Seconds())
+}
+
+func (s *service) previewSuiteBudget(cost loadCost, maxRequests int64, maxDuration time.Duration) (BudgetStatus, []string) {
+	var reasons []string
+	if cost.requests > maxRequests || cost.duration > maxDuration {
+		reasons = append(reasons, fmt.Sprintf("estimated workload costs total %d request units and %v of scheduled load, above the suite limits of %d request units and %v",
+			cost.requests, cost.duration, maxRequests, maxDuration))
+	}
+	budget, costErr, slotErr := s.budget.preview(cost)
+	if costErr != nil {
+		reasons = append(reasons, costErr.Error())
+	}
+	if slotErr != nil {
+		reasons = append(reasons, slotErr.Error())
+	}
+	return budget, reasons
 }
 
 func (s *service) checkRegressionSuite(ctx context.Context, req *mcp.CallToolRequest, in RegressionSuiteInput) (*mcp.CallToolResult, RegressionSuiteResult, error) {

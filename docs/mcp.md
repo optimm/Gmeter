@@ -44,6 +44,7 @@ container "loopback" is the container, not your machine, so to reach a service o
 | `capture_regression_baseline` | Runs a reusable workload within explicit traffic caps and saves the usable trials under one name. |
 | `plan_regression` | Checks the saved baseline, workload, trial count, target policy, and full batch budget without sending test traffic. |
 | `check_regression` | Runs the same workload against a named baseline and returns one regression verdict with evidence from each trial. |
+| `discover_openapi` | Inspects a supplied OpenAPI spec offline and lists operations, required inputs, authentication alternatives, and suggested selections. |
 | `draft_openapi_suite` | Drafts a suite for selected OpenAPI operations, estimates its traffic and lists missing inputs. |
 | `plan_suite_baselines` | Previews capture for every workload, checks the new baseline names and shows the combined cost without test traffic. |
 | `capture_suite_baselines` | Runs a suite on a known-good deployment and publishes all its new baselines together once every trial is usable. |
@@ -138,11 +139,39 @@ Gmeter resolves that environment at the start of each call. The response records
 the commit supplied during promotion, and when it was promoted in `baseline_reference`. To compare with
 a fixed baseline across calls, pass its name directly. [Promotion command](ci.md#promote-a-known-good-baseline)
 
+### Discovering operations in OpenAPI
+
+Call `discover_openapi` with a `spec` string containing the OpenAPI 3.0 or 3.1 YAML or JSON, up to 1 MiB.
+Use `offset` for the zero-based start of a page and `limit` for the number of operations to return.
+The default limit is 50 and the maximum is 100. Use `next_offset` from the result to retrieve the next
+page when present. `total` counts operations across all pages.
+
+Review `operations` for methods, paths, draft support, deprecation, required input names, authentication
+alternatives, and issues. `total` includes diagnostic rows for unresolved path references. Such rows
+carry the path and issue, with no method or operation ID. `suggested_operations` contains up to ten
+supported, non-deprecated GET or HEAD operation IDs from the page and favors operations that need no
+request values or credentials. Review the selection and use the same `spec` and the chosen `operation_id`
+values in `draft_openapi_suite`. Discovery is read-only and offline. References resolve only within the
+supplied document.
+
 ### Drafting a workload suite from OpenAPI
 
 Call `draft_openapi_suite` with the [draft settings](ci.md#draft-a-workload-suite-from-openapi) and a
-`spec` string containing the OpenAPI 3.0 or 3.1 YAML or JSON. Choose up to ten GET or HEAD operation IDs
-and supply the staging base URL. Gmeter uses that URL and reads the supplied document offline.
+`spec` string containing the OpenAPI 3.0 or 3.1 YAML or JSON. Choose up to ten GET or HEAD operation IDs,
+supply an explicit staging base URL, and provide a `baseline` or `environment` and the required request
+values for each operation. Provide all inputs listed in one `auth_alternatives` entry. Pass cookie inputs
+in the operation's `headers.Cookie`, using the normal `name=value` format. Gmeter uses the supplied base
+URL and reads the supplied document offline.
+
+For example, given `{"suggested_operations":[{"operation_id":"search"}]}`, pass the same `spec` and add
+the reviewed `search` selection and its draft settings.
+
+```json
+{
+  "base_url": "https://staging.example.com/api",
+  "operations": [{"operation_id": "search", "baseline": "search-release-1", "query": {"q": "coffee"}}]
+}
+```
 
 Read `request_units` and `load_seconds` to see the estimated cost across the selected operations and trials.
 If the response says `needs_input`, review each operation's `issues` and supply the missing values. A

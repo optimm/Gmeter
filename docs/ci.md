@@ -210,10 +210,38 @@ Use that config for the CLI or the GitHub Action. It resolves the current refere
 source commit in the verdict. Keep the full private baseline directory, including its `.refs` directory and
 `.workload-key`, available to the candidate job.
 
+### Discover operations in OpenAPI
+
+Use `discover-openapi` to inspect a local OpenAPI 3.0 or 3.1 YAML or JSON document up to 1 MiB.
+
+```sh
+gmeter discover-openapi -openapi openapi.yaml
+gmeter discover-openapi -openapi openapi.yaml -offset 50 -limit 50
+```
+
+The JSON contains `total`, an `operations` page, and up to ten `suggested_operations` from that page.
+Each operation reports its ID, method, path, draft support, deprecation, required request input names,
+authentication alternatives, and issues. An unresolved path reference adds a diagnostic row to the
+page and to `total`, with its path and issue and no method or operation ID. Suggestions favor supported,
+non-deprecated GET and HEAD operations that need no request values or credentials. Review the suggestions
+and operation details, then copy selected `operation_id` values into the draft settings below. For
+example, this suggestion corresponds to the `search` entry in `draft.json`.
+
+```json
+{"suggested_operations":[{"operation_id":"search"}]}
+```
+
+Pagination starts at offset zero, with 50 operations per page by default and a maximum of 100.
+Pass the returned `next_offset` as `-offset` for the next page when that field is present.
+A successful discovery exits with status 0, including pages with no suggestions. Invalid input exits
+with status 2. Discovery runs offline and returns names and requirements without spec examples or
+defaults as request values.
+
 ### Draft a workload suite from OpenAPI
 
-Use a local OpenAPI 3.0 or 3.1 YAML or JSON document and select up to ten GET or HEAD operations by their
-`operationId`. In `draft.json`, supply a staging base URL, including any prefix to prepend to all paths.
+Select up to ten GET or HEAD operations by their `operationId` from a local OpenAPI 3.0 or 3.1 document.
+In `draft.json`, supply an explicit staging base URL with any path prefix, a `baseline` or `environment`
+for each selected operation, and the required path, query, header, or authentication values.
 
 ```json
 {
@@ -236,13 +264,14 @@ gmeter draft-suite -openapi openapi.yaml -config draft.json -suite-only > suite.
 
 The default profile is five requests per second for two seconds with one worker and one trial per
 operation. Set `rate`, `duration`, `workers` or `trials` in the draft settings to override it.
-Gmeter sets each check's caps and the suite caps from the schedule. Each operation needs a `baseline`
-name or a promoted `environment`. For suite capture, set a new, distinct `baseline` name on every operation.
+Gmeter sets each check's caps and the suite caps from the schedule. For suite capture, set a new,
+distinct `baseline` name on every operation.
 
-The draft accepts scalar path and query values and request headers, including a `Cookie` header if
-needed. It flags missing required parameters and authentication inputs. It checks the presence of auth
-values. Keep any draft settings or output containing test credentials private, since those values are
-included in the generated workload. Drafting runs offline. It ignores spec server URLs and resolves
+The draft accepts scalar path and query values and request headers. Provide all inputs listed in one
+of the operation's `auth_alternatives`. Supply cookie inputs in `headers.Cookie`, using the normal
+`name=value` format. The draft flags missing required parameters and authentication inputs. Keep any
+draft settings or output containing test credentials private, since those values are included in the
+generated workload. Drafting runs offline. It ignores spec server URLs and resolves
 references only to supported local components in the same document. Drafting supports standard scalar
 parameter serialization and reads documents up to 1 MiB.
 

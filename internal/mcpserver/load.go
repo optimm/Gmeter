@@ -174,6 +174,11 @@ func (s *service) addTools(srv *mcp.Server) {
 		Annotations: &mcp.ToolAnnotations{OpenWorldHint: ptr(true), DestructiveHint: ptr(false)},
 	}, s.checkRegression)
 	mcp.AddTool(srv, &mcp.Tool{
+		Name: "discover_openapi", Title: "Discover operations in an OpenAPI spec",
+		Description: "Inspect supplied OpenAPI YAML or JSON offline. Lists operations, required input names, authentication alternatives, and suggested GET or HEAD operations for review. Use next_offset to retrieve another page. References resolve within the supplied document. Review selected operation IDs before passing them with explicit settings to draft_openapi_suite.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(false)},
+	}, discoverOpenAPI)
+	mcp.AddTool(srv, &mcp.Tool{
 		Name: "draft_openapi_suite", Title: "Draft a regression suite from an OpenAPI spec",
 		Description: "Use supplied OpenAPI YAML or JSON, an explicit staging base URL, and selected GET or HEAD operation IDs to draft a bounded suite. Returns scheduled request and time estimates and missing inputs. Review the suite and use plan_suite_baselines for new baselines or plan_regression_suite for existing baselines. Drafting uses no network and sends no load.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(false)},

@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/optimm/Gmeter/internal/mcpserver"
 )
@@ -37,18 +36,12 @@ func runDraftSuite(ctx context.Context, args []string, stdout, stderr io.Writer)
 		fmt.Fprintf(stderr, "gmeter draft-suite: read config: %v\n", err)
 		return 2
 	}
-	f, err := os.Open(*specPath)
+	spec, err := readOpenAPIFile(*specPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "gmeter draft-suite: read spec: %v\n", err)
 		return 2
 	}
-	defer f.Close()
-	spec, err := io.ReadAll(io.LimitReader(f, mcpserver.MaxOpenAPISpecBytes+1))
-	if err != nil {
-		fmt.Fprintf(stderr, "gmeter draft-suite: read spec: %v\n", err)
-		return 2
-	}
-	in.Spec = string(spec)
+	in.Spec = spec
 	out, err := mcpserver.DraftOpenAPISuite(ctx, in)
 	if err != nil {
 		fmt.Fprintf(stderr, "gmeter draft-suite: %v\n", err)

@@ -2,11 +2,13 @@ package mcpserver
 
 import (
 	"fmt"
+	"iter"
 	"maps"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"unicode"
 
 	"golang.org/x/net/http/httpguts"
 	"gopkg.in/yaml.v3"
@@ -18,6 +20,7 @@ type openAPIParameter struct {
 	Required bool      `yaml:"required"`
 	Style    string    `yaml:"style"`
 	Content  yaml.Node `yaml:"content"`
+	Schema   yaml.Node `yaml:"schema"`
 }
 
 func openAPIHeaders(values map[string]string) (http.Header, error) {
@@ -45,29 +48,31 @@ func (spec openAPISpec) draftTarget(base *url.URL, route openAPIRoute, op OpenAP
 		issues = append(issues, err.Error())
 	}
 	request := &http.Request{Header: headers}
-	checks, parameterIssues := spec.parameters(route)
+	path, pathIssue := parseOpenAPIPath(route.path)
+	if pathIssue != "" {
+		issues = append(issues, pathIssue)
+	}
+	checks, parameterIssues := spec.parameters(route, path.variables)
 	issues = append(issues, parameterIssues...)
 	for _, p := range checks {
 		_, present := requestValue(p.In, p.Name, op, request)
 		if p.In != "path" && p.Required && !present {
 			issues = append(issues, fmt.Sprintf("provide required %s parameter %q", p.In, p.Name))
 		}
-		if (present || p.Required) && !p.scalarStyle() {
-			issues = append(issues, fmt.Sprintf("%s parameter %q uses an unsupported serialization style", p.In, p.Name))
+		if present || p.Required || p.In == "path" {
+			if issue := spec.parameterIssue(p); issue != "" {
+				issues = append(issues, issue)
+			}
 		}
 	}
-	targetURL, pathIssues := openAPITargetURL(base, route.path, op)
-	issues = append(issues, pathIssues...)
-
-	if route.action.RequestBody.Kind != 0 {
-		var body struct {
-			Required bool `yaml:"required"`
-		}
-		if err := openAPIDecode(route.action.RequestBody, "requestBodies", spec.Components.RequestBodies, &body); err != nil {
-			issues = append(issues, err.Error())
-		} else if body.Required {
-			issues = append(issues, "operations with a required request body are unsupported")
-		}
+	var targetURL string
+	if pathIssue == "" {
+		var pathIssues []string
+		targetURL, pathIssues = path.targetURL(base, op)
+		issues = append(issues, pathIssues...)
+	}
+	if issue := spec.requestBodyIssue(route); issue != "" {
+		issues = append(issues, issue)
 	}
 	if issue := spec.securityIssue(route, op, request); issue != "" {
 		issues = append(issues, issue)
@@ -85,19 +90,30 @@ func (spec openAPISpec) draftTarget(base *url.URL, route openAPIRoute, op OpenAP
 	return target, nil
 }
 
-func (spec openAPISpec) parameters(route openAPIRoute) ([]openAPIParameter, []string) {
+func (spec openAPISpec) parameters(route openAPIRoute, pathVariables map[string]bool) ([]openAPIParameter, []string) {
 	params := make(map[string]openAPIParameter)
+	refs := make(map[string]*openAPIParameter)
 	var issues []string
 	// Operation parameters override path parameters with the same name and location.
 	for _, entries := range [][]yaml.Node{route.params, route.action.Parameters} {
 		for _, node := range entries {
-			var p openAPIParameter
-			if err := openAPIDecode(node, "parameters", spec.Components.Parameters, &p); err != nil {
-				issues = append(issues, err.Error())
+			ref := openAPIRef(node)
+			p, cached := refs[ref]
+			if !cached {
+				p = new(openAPIParameter)
+				if err := openAPIDecode(node, "parameters", spec.Components.Parameters, p); err != nil {
+					p = nil
+				}
+				if ref != "" {
+					refs[ref] = p
+				}
+			}
+			if p == nil {
+				issues = appendOpenAPIIssue(issues, "a parameter is invalid or has an unresolved reference")
 				continue
 			}
-			if p.Name == "" || (p.In != "path" && p.In != "query" && p.In != "header" && p.In != "cookie") {
-				issues = append(issues, "a parameter has no name or uses an unsupported location")
+			if !validOpenAPIInputName(p.In, p.Name) {
+				issues = appendOpenAPIIssue(issues, "a parameter has an invalid name or uses an unsupported location")
 				continue
 			}
 			name := p.Name
@@ -108,14 +124,40 @@ func (spec openAPISpec) parameters(route openAPIRoute) ([]openAPIParameter, []st
 					continue // OpenAPI ignores these as Parameter Objects.
 				}
 			}
-			params[p.In+":"+name] = p
+			params[p.In+":"+name] = *p
 		}
 	}
 	ordered := make([]openAPIParameter, 0, len(params))
 	for _, key := range slices.Sorted(maps.Keys(params)) {
-		ordered = append(ordered, params[key])
+		p := params[key]
+		if p.In == "path" && pathVariables != nil && !pathVariables[p.Name] {
+			issues = append(issues, fmt.Sprintf("path parameter %q has no matching placeholder", p.Name))
+			continue
+		}
+		ordered = append(ordered, p)
 	}
 	return ordered, issues
+}
+
+func appendOpenAPIIssue(issues []string, issue string) []string {
+	if !slices.Contains(issues, issue) {
+		return append(issues, issue)
+	}
+	return issues
+}
+
+func validOpenAPIInputName(location, name string) bool {
+	if name == "" || strings.ContainsFunc(name, unicode.IsControl) {
+		return false
+	}
+	switch location {
+	case "path", "query":
+		return true
+	case "header", "cookie":
+		return httpguts.ValidHeaderFieldName(name)
+	default:
+		return false
+	}
 }
 
 func (p openAPIParameter) scalarStyle() bool {
@@ -131,6 +173,69 @@ func (p openAPIParameter) scalarStyle() bool {
 	default:
 		return p.Style == "form"
 	}
+}
+
+func (spec openAPISpec) parameterIssue(p openAPIParameter) string {
+	if !p.scalarStyle() {
+		return fmt.Sprintf("%s parameter %q uses an unsupported serialization style", p.In, p.Name)
+	}
+	if p.Schema.Kind == 0 {
+		return ""
+	}
+	var schema struct {
+		Type yaml.Node `yaml:"type"`
+	}
+	if p.Schema.Kind == yaml.ScalarNode && p.Schema.ShortTag() == "!!bool" && strings.EqualFold(p.Schema.Value, "true") {
+		return ""
+	}
+	if err := openAPIDecode(p.Schema, "schemas", spec.Components.Schemas, &schema); err != nil {
+		return fmt.Sprintf("%s parameter %q has an invalid or unresolved schema", p.In, p.Name)
+	}
+	if !scalarOpenAPIType(schema.Type) {
+		return fmt.Sprintf("%s parameter %q has an unsupported schema type for scalar values", p.In, p.Name)
+	}
+	return ""
+}
+
+func scalarOpenAPIType(node yaml.Node) bool {
+	if node.Kind == 0 {
+		return true // No explicit type restriction.
+	}
+	types := node.Content
+	if node.Kind != yaml.SequenceNode {
+		types = []*yaml.Node{&node}
+	}
+	var scalar bool
+	for _, kind := range types {
+		if kind.Kind != yaml.ScalarNode || kind.ShortTag() != "!!str" {
+			return false
+		}
+		switch kind.Value {
+		case "boolean", "integer", "number", "string":
+			scalar = true
+		case "null":
+			// In 3.1, a nullable scalar may list null alongside its scalar type.
+		default:
+			return false
+		}
+	}
+	return scalar
+}
+
+func (spec openAPISpec) requestBodyIssue(route openAPIRoute) string {
+	if route.action.RequestBody.Kind == 0 {
+		return ""
+	}
+	var body struct {
+		Required bool `yaml:"required"`
+	}
+	if err := openAPIDecode(route.action.RequestBody, "requestBodies", spec.Components.RequestBodies, &body); err != nil {
+		return "request body is invalid or has an unresolved reference"
+	}
+	if body.Required {
+		return "operations with a required request body are unsupported"
+	}
+	return ""
 }
 
 func requestValue(location, name string, op OpenAPIOperation, req *http.Request) (string, bool) {
@@ -154,31 +259,62 @@ func requestValue(location, name string, op OpenAPIOperation, req *http.Request)
 	return "", false
 }
 
-func openAPITargetURL(base *url.URL, path string, op OpenAPIOperation) (string, []string) {
-	if strings.ContainsAny(path, "?#") || strings.ContainsAny(openAPIPathVar.ReplaceAllString(path, ""), "{}") {
-		return "", []string{"operation has an invalid path template"}
+type openAPIPathTemplate struct {
+	path      string
+	variables map[string]bool
+}
+
+func parseOpenAPIPath(path string) (openAPIPathTemplate, string) {
+	const invalidTemplate = "operation has an invalid path template"
+	if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "?#") {
+		return openAPIPathTemplate{}, invalidTemplate
 	}
-	var issues []string
-	missing := make(map[string]bool)
-	escaped := openAPIPathVar.ReplaceAllStringFunc(path, func(variable string) string {
+	variables := make(map[string]bool)
+	var invalidName bool
+	shape := openAPIPathVar.ReplaceAllStringFunc(path, func(variable string) string {
 		name := variable[1 : len(variable)-1]
-		if value := op.Path[name]; value != "" {
-			return url.PathEscape(value)
+		if strings.Contains(name, "/") || strings.ContainsFunc(name, unicode.IsSpace) || !validOpenAPIInputName("path", name) {
+			invalidName = true
 		}
-		if !missing[name] {
-			issues = append(issues, fmt.Sprintf("provide required path parameter %q", name))
-			missing[name] = true
-		}
-		return variable
+		variables[name] = true
+		return "x"
 	})
-	if len(issues) > 0 {
-		return "", issues
+	if invalidName || strings.ContainsAny(shape, "{}") {
+		return openAPIPathTemplate{}, invalidTemplate
 	}
+	return openAPIPathTemplate{path: path, variables: variables}, openAPIEscapedPathIssue(shape)
+}
+
+func openAPIEscapedPathIssue(escaped string) string {
 	for segment := range strings.SplitSeq(escaped, "/") {
 		part, err := url.PathUnescape(segment)
 		if err != nil || part == "." || part == ".." {
-			return "", []string{"operation path contains an invalid escape or dot segment"}
+			return "operation path contains an invalid escape or dot segment"
 		}
+	}
+	decoded, _ := url.PathUnescape(escaped) // Each segment passed above.
+	u := url.URL{Path: decoded, RawPath: escaped}
+	if u.EscapedPath() != escaped {
+		return "operation path contains characters that must be URL-escaped in the spec"
+	}
+	return ""
+}
+
+func (path openAPIPathTemplate) targetURL(base *url.URL, op OpenAPIOperation) (string, []string) {
+	var issues []string
+	for _, name := range slices.Sorted(maps.Keys(path.variables)) {
+		if op.Path[name] == "" {
+			issues = append(issues, fmt.Sprintf("provide required path parameter %q", name))
+		}
+	}
+	if len(issues) > 0 {
+		return "", issues
+	}
+	escaped := openAPIPathVar.ReplaceAllStringFunc(path.path, func(variable string) string {
+		return url.PathEscape(op.Path[variable[1:len(variable)-1]])
+	})
+	if issue := openAPIEscapedPathIssue(escaped); issue != "" {
+		return "", []string{issue}
 	}
 	u := *base
 	u.RawPath = strings.TrimRight(base.EscapedPath(), "/") + escaped
@@ -198,40 +334,16 @@ func openAPITargetURL(base *url.URL, path string, op OpenAPIOperation) (string, 
 }
 
 func (spec openAPISpec) securityIssue(route openAPIRoute, op OpenAPIOperation, req *http.Request) string {
-	security := spec.Security
-	if route.action.Security != nil {
-		security = *route.action.Security
-	}
-	if len(security) == 0 {
-		return ""
-	}
 	var alternatives []string
-	for _, alternative := range security {
+	for alternative := range spec.securityInputs(route) {
 		var missing []string
-		for _, name := range slices.Sorted(maps.Keys(alternative)) {
-			var scheme struct {
-				Type string `yaml:"type"`
-				In   string `yaml:"in"`
-				Name string `yaml:"name"`
-			}
-			if err := openAPIDecode(spec.Components.SecuritySchemes[name], "securitySchemes", spec.Components.SecuritySchemes, &scheme); err != nil {
-				missing = append(missing, fmt.Sprintf("a supported security scheme for %q", name))
+		for _, input := range alternative {
+			if input.In == "" {
+				missing = append(missing, fmt.Sprintf("a supported security scheme for %q", input.Scheme))
 				continue
 			}
-			switch scheme.Type {
-			case "http", "oauth2", "openIdConnect":
-				scheme.In, scheme.Name = "header", "Authorization"
-			case "apiKey":
-				// Use the location and name declared by the spec.
-			default:
-				scheme.In = ""
-			}
-			if scheme.Name == "" || (scheme.In != "header" && scheme.In != "query" && scheme.In != "cookie") {
-				missing = append(missing, fmt.Sprintf("a supported security scheme for %q", name))
-				continue
-			}
-			if value, _ := requestValue(scheme.In, scheme.Name, op, req); value == "" {
-				missing = append(missing, fmt.Sprintf("%s %q for %q", scheme.In, scheme.Name, name))
+			if value, _ := requestValue(input.In, input.Name, op, req); value == "" {
+				missing = append(missing, fmt.Sprintf("%s %q for %q", input.In, input.Name, input.Scheme))
 			}
 		}
 		if len(missing) == 0 {
@@ -239,5 +351,61 @@ func (spec openAPISpec) securityIssue(route openAPIRoute, op OpenAPIOperation, r
 		}
 		alternatives = append(alternatives, strings.Join(missing, " and "))
 	}
+	if len(alternatives) == 0 {
+		return ""
+	}
 	return "provide authentication inputs for one of the alternatives (" + strings.Join(alternatives, " or ") + ")"
+}
+
+func (spec openAPISpec) securityInputs(route openAPIRoute) iter.Seq[[]OpenAPIRequiredInput] {
+	return func(yield func([]OpenAPIRequiredInput) bool) {
+		security := spec.Security
+		if route.action.Security != nil {
+			security = *route.action.Security
+		}
+		for _, alternative := range security {
+			if len(alternative) == 0 {
+				return // An empty requirement makes authentication optional.
+			}
+		}
+		cached := make(map[string]OpenAPIRequiredInput)
+		for _, alternative := range security {
+			inputs := make([]OpenAPIRequiredInput, 0, len(alternative))
+			for _, name := range slices.Sorted(maps.Keys(alternative)) {
+				input, ok := cached[name]
+				if !ok {
+					input = spec.securityInput(name)
+					cached[name] = input
+				}
+				inputs = append(inputs, input)
+			}
+			if !yield(inputs) {
+				return
+			}
+		}
+	}
+}
+
+func (spec openAPISpec) securityInput(name string) OpenAPIRequiredInput {
+	input := OpenAPIRequiredInput{Scheme: name}
+	var scheme struct {
+		Type string `yaml:"type"`
+		In   string `yaml:"in"`
+		Name string `yaml:"name"`
+	}
+	if name == "" || strings.ContainsFunc(name, unicode.IsControl) {
+		return input
+	}
+	if err := openAPIDecode(spec.Components.SecuritySchemes[name], "securitySchemes", spec.Components.SecuritySchemes, &scheme); err != nil {
+		return input
+	}
+	switch scheme.Type {
+	case "http", "oauth2", "openIdConnect":
+		input.In, input.Name = "header", "Authorization"
+	case "apiKey":
+		if scheme.In != "path" && validOpenAPIInputName(scheme.In, scheme.Name) {
+			input.In, input.Name = scheme.In, scheme.Name
+		}
+	}
+	return input
 }

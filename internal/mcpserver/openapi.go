@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -65,6 +67,7 @@ type openAPISpec struct {
 		PathItems       map[string]yaml.Node `yaml:"pathItems"`
 		Parameters      map[string]yaml.Node `yaml:"parameters"`
 		RequestBodies   map[string]yaml.Node `yaml:"requestBodies"`
+		Schemas         map[string]yaml.Node `yaml:"schemas"`
 		SecuritySchemes map[string]yaml.Node `yaml:"securitySchemes"`
 	} `yaml:"components"`
 }
@@ -74,6 +77,7 @@ type openAPIAction struct {
 	Parameters  []yaml.Node            `yaml:"parameters"`
 	RequestBody yaml.Node              `yaml:"requestBody"`
 	Security    *[]map[string][]string `yaml:"security"`
+	Deprecated  yaml.Node              `yaml:"deprecated"`
 }
 
 type openAPIRoute struct {
@@ -82,28 +86,59 @@ type openAPIRoute struct {
 	action       openAPIAction
 }
 
+type openAPIPathItem struct {
+	parameters  []yaml.Node
+	operations  []openAPIPathOperation
+	invalid     error
+	issueMethod string
+}
+
+type openAPIPathOperation struct {
+	method string
+	action openAPIAction
+}
+
 var (
-	openAPIVersion = regexp.MustCompile(`^3\.[01]\.[0-9]+$`)
-	openAPIPathVar = regexp.MustCompile(`\{([^{}]+)\}`)
+	openAPIVersion     = regexp.MustCompile(`^3\.[01]\.[0-9]+$`)
+	openAPIPathVar     = regexp.MustCompile(`\{([^{}]+)\}`)
+	openAPIPathMethods = [...]string{"delete", "get", "head", "options", "patch", "post", "put", "trace"}
 )
+
+func parseOpenAPISpec(ctx context.Context, contents string) (openAPISpec, error) {
+	if err := ctx.Err(); err != nil {
+		return openAPISpec{}, err
+	}
+	if len(contents) > MaxOpenAPISpecBytes {
+		return openAPISpec{}, fmt.Errorf("OpenAPI spec exceeds %d bytes", MaxOpenAPISpecBytes)
+	}
+	decoder := yaml.NewDecoder(strings.NewReader(contents))
+	var doc yaml.Node
+	if err := decoder.Decode(&doc); err != nil {
+		return openAPISpec{}, fmt.Errorf("expected an OpenAPI YAML or JSON document")
+	}
+	if err := checkOpenAPIAliasExpansion(ctx, &doc); err != nil {
+		return openAPISpec{}, err
+	}
+	var spec openAPISpec
+	if err := doc.Decode(&spec); err != nil {
+		return openAPISpec{}, fmt.Errorf("expected an OpenAPI YAML or JSON document")
+	}
+	var extra yaml.Node
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return openAPISpec{}, fmt.Errorf("expected exactly one OpenAPI document")
+	}
+	if !openAPIVersion.MatchString(spec.Version) || len(spec.Paths) == 0 {
+		return openAPISpec{}, fmt.Errorf("expected an OpenAPI 3.0 or 3.1 document with paths")
+	}
+	return spec, ctx.Err()
+}
 
 // DraftOpenAPISuite uses only the supplied document and explicit request values.
 func DraftOpenAPISuite(ctx context.Context, in OpenAPISuiteInput) (OpenAPISuiteDraft, error) {
 	var out OpenAPISuiteDraft
-	if len(in.Spec) > MaxOpenAPISpecBytes {
-		return out, fmt.Errorf("OpenAPI spec exceeds %d bytes", MaxOpenAPISpecBytes)
-	}
-	decoder := yaml.NewDecoder(strings.NewReader(in.Spec))
-	var spec openAPISpec
-	if err := decoder.Decode(&spec); err != nil {
-		return out, fmt.Errorf("expected an OpenAPI YAML or JSON document: %w", err)
-	}
-	var extra yaml.Node
-	if err := decoder.Decode(&extra); err != io.EOF {
-		return out, fmt.Errorf("expected exactly one OpenAPI document")
-	}
-	if !openAPIVersion.MatchString(spec.Version) || len(spec.Paths) == 0 {
-		return out, fmt.Errorf("expected an OpenAPI 3.0 or 3.1 document with paths")
+	spec, err := parseOpenAPISpec(ctx, in.Spec)
+	if err != nil {
+		return out, err
 	}
 	base, err := url.Parse(in.BaseURL)
 	if err != nil || (base.Scheme != "https" && base.Scheme != "http") || base.Hostname() == "" ||
@@ -210,56 +245,142 @@ func (in OpenAPISuiteSettings) schedule(ctx context.Context) (LoadTestInput, loa
 func (spec openAPISpec) routes(ctx context.Context) (map[string]openAPIRoute, map[string]bool, error) {
 	routes := make(map[string]openAPIRoute)
 	duplicates := make(map[string]bool)
-	for path, node := range spec.Paths {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+	err := spec.walkPaths(ctx, func(path string, item *openAPIPathItem, err error) error {
+		if err != nil {
+			return fmt.Errorf("invalid OpenAPI path item %q: %w", path, err)
 		}
-		if !strings.HasPrefix(path, "/") {
-			continue
+		if item == nil {
+			return nil // an unresolved reference is unavailable for drafting
 		}
-		var fields map[string]yaml.Node
-		if err := openAPIDecode(node, "pathItems", spec.Components.PathItems, &fields); err != nil {
-			if openAPIRef(node) != "" {
-				continue // a referenced path outside the document cannot be discovered
+		if item.invalid != nil {
+			if item.issueMethod != "" {
+				return fmt.Errorf("invalid OpenAPI operation %s %q: %w", item.issueMethod, path, item.invalid)
 			}
-			return nil, nil, fmt.Errorf("invalid OpenAPI path item %q: %w", path, err)
+			return fmt.Errorf("invalid parameters for OpenAPI path %q: %w", path, item.invalid)
 		}
-		var params []yaml.Node
-		if node, ok := fields["parameters"]; ok {
-			if err := node.Decode(&params); err != nil {
-				return nil, nil, fmt.Errorf("invalid parameters for OpenAPI path %q: %w", path, err)
-			}
-		}
-		for _, method := range []string{"get", "head", "post", "put", "patch", "delete", "options", "trace"} {
-			node, ok := fields[method]
-			if !ok {
-				continue
-			}
-			var action openAPIAction
-			if err := node.Decode(&action); err != nil {
-				return nil, nil, fmt.Errorf("invalid OpenAPI operation %s %q: %w", strings.ToUpper(method), path, err)
-			}
+		for _, operation := range item.operations {
+			action := operation.action
 			if action.ID != "" {
 				if _, exists := routes[action.ID]; exists {
 					duplicates[action.ID] = true
 				} else {
-					routes[action.ID] = openAPIRoute{method: strings.ToUpper(method), path: path, params: params, action: action}
+					routes[action.ID] = openAPIRoute{method: operation.method, path: path, params: item.parameters, action: action}
 				}
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	return routes, duplicates, nil
 }
 
+func (spec openAPISpec) walkPaths(ctx context.Context, visit func(string, *openAPIPathItem, error) error) error {
+	cached := make(map[string]*openAPIPathItem)
+	for _, path := range slices.Sorted(maps.Keys(spec.Paths)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !strings.HasPrefix(path, "/") {
+			continue
+		}
+		item, err := spec.pathItem(ctx, spec.Paths[path], cached)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := visit(path, item, err); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (spec openAPISpec) pathItem(ctx context.Context, node yaml.Node, cached map[string]*openAPIPathItem) (*openAPIPathItem, error) {
+	var refs []string
+	var item *openAPIPathItem
+	var err error
+	seen := make(map[string]bool)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		ref, hasRef := openAPIRefField(node)
+		if !hasRef {
+			item, err = decodeOpenAPIPathItem(node)
+			break
+		}
+		if prior, ok := cached[ref]; ok {
+			item = prior
+			break
+		}
+		if seen[ref] {
+			break
+		}
+		refs = append(refs, ref)
+		seen[ref] = true
+		name, local := strings.CutPrefix(ref, "#/components/pathItems/")
+		next, exists := spec.Components.PathItems[name]
+		if !local || !exists {
+			break
+		}
+		node = next
+	}
+	for _, ref := range refs {
+		cached[ref] = item
+	}
+	if len(refs) > 0 {
+		return item, nil // malformed referenced items are also unresolved
+	}
+	return item, err
+}
+
+func decodeOpenAPIPathItem(node yaml.Node) (*openAPIPathItem, error) {
+	if node.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("expected an object")
+	}
+	var fields map[string]yaml.Node
+	if err := node.Decode(&fields); err != nil {
+		return nil, err
+	}
+	item := &openAPIPathItem{}
+	if params, exists := fields["parameters"]; exists {
+		if err := params.Decode(&item.parameters); err != nil {
+			item.invalid = err
+			return item, nil
+		}
+	}
+	for _, method := range openAPIPathMethods {
+		if operation, exists := fields[method]; exists {
+			row := openAPIPathOperation{method: strings.ToUpper(method)}
+			if err := operation.Decode(&row.action); err != nil {
+				item.invalid, item.issueMethod = err, row.method
+				return item, nil
+			}
+			item.operations = append(item.operations, row)
+		}
+	}
+	return item, nil
+}
+
 func openAPIRef(node yaml.Node) string {
+	ref, _ := openAPIRefField(node)
+	return ref
+}
+
+func openAPIRefField(node yaml.Node) (string, bool) {
 	if node.Kind == yaml.MappingNode {
 		for i := 0; i < len(node.Content); i += 2 {
 			if node.Content[i].Value == "$ref" {
-				return node.Content[i+1].Value
+				value := node.Content[i+1]
+				if value.Kind == yaml.ScalarNode && value.ShortTag() == "!!str" {
+					return value.Value, true
+				}
+				return "", true
 			}
 		}
 	}
-	return ""
+	return "", false
 }
 
 func openAPIDecode(node yaml.Node, category string, components map[string]yaml.Node, out any) error {
@@ -268,14 +389,14 @@ func openAPIDecode(node yaml.Node, category string, components map[string]yaml.N
 		if node.Kind != yaml.MappingNode {
 			return fmt.Errorf("expected an object")
 		}
-		ref := openAPIRef(node)
-		if ref == "" {
+		ref, hasRef := openAPIRefField(node)
+		if !hasRef {
 			return node.Decode(out)
 		}
 		name, local := strings.CutPrefix(ref, "#/components/"+category+"/")
 		next, exists := components[name]
 		if !local || !exists || seen[name] {
-			return fmt.Errorf("unresolved %s reference %q; supply a resolvable local component", category, ref)
+			return fmt.Errorf("unresolved %s reference; supply a resolvable local component", category)
 		}
 		seen[name] = true
 		node = next

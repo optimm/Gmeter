@@ -254,12 +254,13 @@ type Window struct {
 
 // Result is the outcome of a run.
 type Result struct {
-	Elapsed   time.Duration  // wall time until the last request finished
-	Workers   int            // workers that ran the load (the sum on a merge)
-	Scheduled uint64         // requests dispatched to workers
-	Dropped   uint64         // owed by the schedule but never dispatched (cancel / hung server)
-	Statuses  map[int]uint64 // HTTP status code -> count
-	Errors    map[string]uint64
+	StartedInStage uint64         // requests (or sessions) workers started before their own stage ended
+	Elapsed        time.Duration  // wall time until the last request finished
+	Workers        int            // workers that ran the load (the sum on a merge)
+	Scheduled      uint64         // requests dispatched to workers
+	Dropped        uint64         // owed by the schedule but never dispatched (cancel / hung server)
+	Statuses       map[int]uint64 // HTTP status code -> count
+	Errors         map[string]uint64
 
 	// Corrected is latency measured from each request's intended send time.
 	// Service is latency measured from when it was actually sent.
@@ -329,13 +330,13 @@ type Failure struct {
 func (f Failure) Error() string { return f.Kind + ": " + f.Err.Error() }
 func (f Failure) Unwrap() error { return f.Err }
 
-// lateTolerance is how far past its due time the scheduler may reach a request
+// LateDispatchTolerance is how far past its due time the scheduler may reach a request
 // before it counts as late. Without it, random arrivals would trip the count on
 // a healthy generator: two requests a few microseconds apart leave the second
 // one overdue by microseconds when the scheduler finishes the first. Real
 // saturation is far above this: a worker stuck in a slow request leaves the
 // scheduler blocked, and the requests behind it milliseconds or more late.
-const lateTolerance = time.Millisecond
+const LateDispatchTolerance = time.Millisecond
 
 const (
 	// TimerLagWarn is the timer-lag p99 above which the generator is being
@@ -349,7 +350,7 @@ const (
 // reachedLate reports whether the scheduler, finding a request at now that was
 // due at due, was behind schedule by enough to count it as late.
 func reachedLate(now, due time.Time) bool {
-	return now.Sub(due) > lateTolerance
+	return now.Sub(due) > LateDispatchTolerance
 }
 
 // GeneratorHealth contains the measured signal used to decide whether the
@@ -419,6 +420,12 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	}
 	stopSampler := startSampler(cfg, &live, start, tallies)
 
+	stageEnds := make([]time.Time, len(cfg.Stages))
+	end := start
+	for i, stage := range cfg.Stages {
+		end = end.Add(stage.Duration)
+		stageEnds[i] = end
+	}
 	stages := make([]partTally, len(cfg.Stages))
 	labels := make([]partTally, len(cfg.labels))
 	var phases *phaseTally
@@ -439,7 +446,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	jobs := make(chan job, cfg.Workers)
 	var wg sync.WaitGroup
 	for i, t := range tallies {
-		w := &worker{start: start, client: clients[i%len(clients)], cfg: cfg, live: &live, t: t, stages: stages, labels: labels, phases: phases, jstats: jstats, jt: jt}
+		w := &worker{start: start, stageEnds: stageEnds, client: clients[i%len(clients)], cfg: cfg, live: &live, t: t, stages: stages, labels: labels, phases: phases, jstats: jstats, jt: jt}
 		wg.Go(func() { w.run(ctx, jobs) })
 	}
 
@@ -546,6 +553,7 @@ loop:
 	}
 	changes := map[[2]int]uint64{}
 	for _, t := range tallies {
+		res.StartedInStage += t.startedInStage
 		t.corrected.AddTo(res.Corrected)
 		t.service.AddTo(res.Service)
 		for code, c := range t.statuses {
@@ -667,7 +675,7 @@ func (c Config) normalize() (Config, error) {
 			case seen[st.Label]:
 				return c, fmt.Errorf("runner: journey step %q: two steps share a label; step labels must be unique", st.Label)
 			}
-				seen[st.Label] = true
+			seen[st.Label] = true
 		}
 		if len(c.Stages) == 0 { // Rate and Duration say the session rate and length, like a plain run
 			c.Stages = pacer.ConstantRate(c.Rate, c.Duration)
@@ -913,6 +921,7 @@ func windowOf(d *hist.Histogram, interval time.Duration) Window {
 // are Recorders so the progress goroutine can read them mid-run; its maps are
 // plain because only Run touches them, after the workers have exited.
 type tally struct {
+	startedInStage     uint64
 	corrected, service *hist.Recorder
 	statuses           map[int]uint64
 	codes              map[string]uint64
@@ -1015,16 +1024,17 @@ func (p *partTally) bad() {
 }
 
 type worker struct {
-	start  time.Time // of the run, that a Sample's times are offsets from
-	client *http.Client
-	cfg    Config
-	live   *counters
-	t      *tally
-	stages []partTally
-	labels []partTally // empty unless the requests carry labels
-	phases *phaseTally // nil unless phases were asked for
+	stageEnds []time.Time
+	start     time.Time // of the run, that a Sample's times are offsets from
+	client    *http.Client
+	cfg       Config
+	live      *counters
+	t         *tally
+	stages    []partTally
+	labels    []partTally // empty unless the requests carry labels
+	phases    *phaseTally // nil unless phases were asked for
 
-	jstats *journeyStats        // the run's journey counters; nil unless a journey ran
+	jstats *journeyStats         // the run's journey counters; nil unless a journey ran
 	jt     map[string]*partTally // the shared tallies of the journey's step labels; nil otherwise
 }
 
@@ -1034,8 +1044,16 @@ func (w *worker) run(ctx context.Context, jobs <-chan job) {
 	}
 }
 
+// Count starts at the worker, after queueing, separately from when responses finish.
+func (w *worker) recordStart(j job, sent time.Time) {
+	if sent.Before(w.stageEnds[j.stage]) {
+		w.t.startedInStage++
+	}
+}
+
 func (w *worker) do(ctx context.Context, j job) {
 	if w.cfg.Journey != nil {
+		w.recordStart(j, time.Now()) // one scheduled job starts one session
 		w.doJourney(ctx, j)
 		return
 	}
@@ -1086,6 +1104,7 @@ func (w *worker) do(ctx context.Context, j job) {
 	}
 
 	sent := time.Now()
+	w.recordStart(j, sent)
 	resp, err := w.client.Do(req)
 	var status int
 	if err == nil {
@@ -1134,6 +1153,7 @@ func (w *worker) do(ctx context.Context, j job) {
 // call makes j a Config.Call instead of an HTTP request.
 func (w *worker) call(ctx, callCtx context.Context, j job) {
 	sent := time.Now()
+	w.recordStart(j, sent)
 	code, err := w.cfg.Call(callCtx)
 	finished := time.Now()
 	if err != nil {

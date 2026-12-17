@@ -43,8 +43,14 @@ func TestMCPServesTheToolsOverStdio(t *testing.T) {
 	var names []string
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
+		if tool.Name == "discover_openapi" {
+			a := tool.Annotations
+			if a == nil || !a.ReadOnlyHint || a.OpenWorldHint == nil || *a.OpenWorldHint {
+				t.Errorf("discover_openapi must be read-only and closed world: %+v", a)
+			}
+		}
 	}
-	if got := strings.Join(names, ","); got != "check_slo,compare_runs,find_capacity,load_test" {
+	if got := strings.Join(names, ","); got != "cancel_run,capture_regression_baseline,capture_suite_baselines,check_regression,check_regression_suite,check_slo,compare_runs,discover_openapi,draft_openapi_suite,explain_run,find_capacity,get_baseline_reference,get_run,get_suite_reference,list_baselines,load_test,plan_regression,plan_regression_suite,plan_suite_baselines,plan_test,run_plan,save_baseline,start_run" {
 		t.Errorf("tools = %s", got)
 	}
 }

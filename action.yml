@@ -1,5 +1,5 @@
 name: Gmeter load test
-description: Run an open-loop Gmeter load test in CI, gate on an SLO or a p99 regression, and publish the report.
+description: Run a Gmeter load test in CI, gate on an SLO or regression, and publish the result.
 
 branding:
   icon: activity
@@ -7,8 +7,9 @@ branding:
 
 inputs:
   url:
-    description: Target URL, exactly as it would follow the flags of `gmeter` or `gmeter find`.
-    required: true
+    description: Target URL for report, SLO, and diff modes. Regression mode reads the URL from its config.
+    required: false
+    default: ""
   args:
     description: >-
       Extra flags for a plain run, written as they would appear before the URL, e.g.
@@ -48,8 +49,28 @@ inputs:
     description: Percent by which a replay endpoint's corrected p99 may rise before `gmeter diff` fails.
     required: false
     default: ""
+  regression-config:
+    description: Path to the JSON config for a single regression check or a suite.
+    required: false
+    default: ""
+  regression-suite:
+    description: Set to true when regression-config contains a suite of workloads.
+    required: false
+    default: "false"
+  baseline-dir:
+    description: Private directory holding the named baseline and its workload key. Required with regression-config.
+    required: false
+    default: ""
+  allow:
+    description: Comma-separated target hosts or ranges allowed in regression mode besides loopback.
+    required: false
+    default: ""
+  scenario-dir:
+    description: Directory of named journey scenarios for regression mode.
+    required: false
+    default: ""
   output:
-    description: Path of the JSON summary to write and upload.
+    description: Path of the JSON report or regression verdict to write and upload.
     required: false
     default: gmeter-report.json
   artifact-name:
@@ -59,7 +80,11 @@ inputs:
 
 outputs:
   json-path:
-    description: Absolute path of the JSON summary written by this step.
+    description: Absolute path of the JSON report or regression verdict.
+    value: ${{ steps.prepare.outputs.json-path }}
+  regression-outcome:
+    description: The regression check outcome (passed, regressed, inconclusive, or error).
+    value: ${{ steps.regression.outputs.outcome }}
 
 runs:
   using: composite
@@ -166,25 +191,62 @@ runs:
       shell: bash
       env:
         OUTPUT: ${{ inputs.output }}
+        URL: ${{ inputs.url }}
+        ARGS: ${{ inputs.args }}
         SLO: ${{ inputs.slo }}
+        FIND_ARGS: ${{ inputs.find-args }}
         BASELINE: ${{ inputs.baseline }}
+        THRESHOLD: ${{ inputs.threshold }}
+        ERROR_THRESHOLD: ${{ inputs.error-threshold }}
+        ENDPOINT_THRESHOLD: ${{ inputs.endpoint-threshold }}
+        REGRESSION_CONFIG: ${{ inputs.regression-config }}
+        REGRESSION_SUITE: ${{ inputs.regression-suite }}
+        BASELINE_DIR: ${{ inputs.baseline-dir }}
+        ALLOW: ${{ inputs.allow }}
+        SCENARIO_DIR: ${{ inputs.scenario-dir }}
       run: |
         set -euo pipefail
-        if [ -n "$SLO" ] && [ -n "$BASELINE" ]; then
+        if [ "$REGRESSION_SUITE" != true ] && [ "$REGRESSION_SUITE" != false ]; then
+          echo "gmeter action: regression-suite must be true or false" >&2
+          exit 2
+        fi
+        if [ "$REGRESSION_SUITE" = true ] && [ -z "$REGRESSION_CONFIG" ]; then
+          echo "gmeter action: regression-suite requires regression-config" >&2
+          exit 2
+        fi
+        if [ -n "$REGRESSION_CONFIG" ]; then
+          if [ -z "$BASELINE_DIR" ]; then
+            echo "gmeter action: baseline-dir is required with regression-config" >&2
+            exit 2
+          fi
+          if [ -n "$URL$ARGS$SLO$FIND_ARGS$BASELINE$THRESHOLD$ERROR_THRESHOLD$ENDPOINT_THRESHOLD" ]; then
+            echo "gmeter action: regression-config cannot be combined with report, SLO, or diff inputs" >&2
+            exit 2
+          fi
+        elif [ -n "$BASELINE_DIR$ALLOW$SCENARIO_DIR" ]; then
+          echo "gmeter action: baseline-dir, allow, and scenario-dir require regression-config" >&2
+          exit 2
+        elif [ -z "$URL" ]; then
+          echo "gmeter action: provide url or regression-config" >&2
+          exit 2
+        elif [ -n "$SLO" ] && [ -n "$BASELINE" ]; then
           echo "gmeter action: use either slo or baseline, not both" >&2
           exit 2
         fi
-        if [ "$OUTPUT" = "-" ]; then
-          echo "gmeter action: output must be a file path, not -" >&2
-          exit 2
-        fi
-        mkdir -p "$(dirname "$OUTPUT")"
-        abs_dir="$(cd "$(dirname "$OUTPUT")" && pwd)"
-        echo "json-path=$abs_dir/$(basename "$OUTPUT")" >> "$GITHUB_OUTPUT"
+        case "$OUTPUT" in
+          ""|-|*$'\n'*|*$'\r'*)
+            echo "gmeter action: output must be a file path on one line" >&2
+            exit 2 ;;
+        esac
+        output_dir="$(dirname -- "$OUTPUT")"
+        mkdir -p -- "$output_dir"
+        abs_dir="$(cd -- "$output_dir" && pwd)"
+        printf 'json-path=%s/%s\n' "$abs_dir" "$(basename -- "$OUTPUT")" >> "$GITHUB_OUTPUT"
         : > "$RUNNER_TEMP/gmeter-run.log"
         : > "$RUNNER_TEMP/gmeter-diff.log"
 
     - name: Run the load test
+      if: ${{ inputs.regression-config == '' }}
       shell: bash
       env:
         URL: ${{ inputs.url }}
@@ -209,7 +271,7 @@ runs:
         eval "$cmd" 2>&1 | tee -a "$log"
 
     - name: Check for a regression
-      if: ${{ inputs.baseline != '' }}
+      if: ${{ inputs.regression-config == '' && inputs.baseline != '' }}
       shell: bash
       env:
         BASELINE: ${{ inputs.baseline }}
@@ -235,6 +297,47 @@ runs:
 
         eval "$cmd" 2>&1 | tee -a "$log"
 
+    - name: Check against a named regression baseline
+      id: regression
+      if: ${{ inputs.regression-config != '' }}
+      shell: bash
+      env:
+        REGRESSION_CONFIG: ${{ inputs.regression-config }}
+        REGRESSION_SUITE: ${{ inputs.regression-suite }}
+        BASELINE_DIR: ${{ inputs.baseline-dir }}
+        ALLOW: ${{ inputs.allow }}
+        SCENARIO_DIR: ${{ inputs.scenario-dir }}
+        OUTPUT: ${{ inputs.output }}
+      run: |
+        set -euo pipefail
+        flags=(-config "$REGRESSION_CONFIG" -baseline-dir "$BASELINE_DIR" -json "$OUTPUT")
+        [ "$REGRESSION_SUITE" = false ] || flags+=(-suite)
+        [ -z "$ALLOW" ] || flags+=(-allow "$ALLOW")
+        [ -z "$SCENARIO_DIR" ] || flags+=(-scenario-dir "$SCENARIO_DIR")
+
+        log="$RUNNER_TEMP/gmeter-run.log"
+        status=0
+        gmeter regression "${flags[@]}" > "$log" 2>&1 || status=$?
+        cat "$log"
+        case "$status" in
+          0) outcome=passed ;;
+          1) outcome=regressed ;;
+          3) outcome=inconclusive ;;
+          *) outcome=error ;;
+        esac
+        if [ "$outcome" != error ]; then
+          if [ -s "$OUTPUT" ]; then
+            echo "report-written=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "gmeter action: regression verdict file is missing" >&2
+            outcome=error
+            status=2
+          fi
+        fi
+        printf 'outcome=%s\n' "$outcome" >> "$GITHUB_OUTPUT"
+        printf 'Gmeter regression: %s\n' "$outcome"
+        exit "$status"
+
     - name: Write the reports to the job summary
       if: ${{ always() }}
       shell: bash
@@ -243,11 +346,17 @@ runs:
         ARTIFACT_NAME: ${{ inputs.artifact-name }}
         SLO: ${{ inputs.slo }}
         BASELINE: ${{ inputs.baseline }}
+        REGRESSION_CONFIG: ${{ inputs.regression-config }}
+        REGRESSION_SUITE: ${{ inputs.regression-suite }}
+        REGRESSION_OUTCOME: ${{ steps.regression.outputs.outcome }}
+        REGRESSION_REPORT: ${{ steps.regression.outputs.report-written }}
       run: |
         set -euo pipefail
         [ -n "${GITHUB_STEP_SUMMARY:-}" ] || exit 0
 
-        if [ -n "$SLO" ]; then mode="SLO gate"
+        if [ "$REGRESSION_SUITE" = true ]; then mode="regression suite"
+        elif [ -n "$REGRESSION_CONFIG" ]; then mode="regression gate"
+        elif [ -n "$SLO" ]; then mode="SLO gate"
         elif [ -n "$BASELINE" ]; then mode="diff gate"
         else mode="report"; fi
 
@@ -255,17 +364,27 @@ runs:
           echo "## Gmeter"
           echo
           echo "- Mode: $mode"
-          echo "- JSON report: $OUTPUT"
-          echo "- Artifact: $ARTIFACT_NAME"
+          if [ -n "$REGRESSION_CONFIG" ]; then
+            echo "- Verdict: ${REGRESSION_OUTCOME:-not run}"
+            if [ "$REGRESSION_REPORT" = true ]; then
+              echo "- JSON verdict: $OUTPUT"
+              echo "- Artifact: $ARTIFACT_NAME"
+            fi
+          else
+            echo "- JSON report: $OUTPUT"
+            echo "- Artifact: $ARTIFACT_NAME"
+          fi
           echo
           echo "<details><summary>Run report</summary>"
           echo
           echo "````text"
-          cat "$RUNNER_TEMP/gmeter-run.log" 2>/dev/null || true
+          if [ -z "$REGRESSION_CONFIG" ] || [ -n "$REGRESSION_OUTCOME" ]; then
+            cat "$RUNNER_TEMP/gmeter-run.log" 2>/dev/null || true
+          fi
           echo "````"
           echo
           echo "</details>"
-          if [ -s "$RUNNER_TEMP/gmeter-diff.log" ]; then
+          if [ -z "$REGRESSION_CONFIG" ] && [ -s "$RUNNER_TEMP/gmeter-diff.log" ]; then
             echo
             echo "<details><summary>Comparison with baseline</summary>"
             echo
@@ -278,7 +397,7 @@ runs:
         } >> "$GITHUB_STEP_SUMMARY"
 
     - name: Upload the JSON report
-      if: ${{ always() }}
+      if: ${{ always() && (inputs.regression-config == '' || steps.regression.outputs.report-written == 'true') }}
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: ${{ inputs.artifact-name }}

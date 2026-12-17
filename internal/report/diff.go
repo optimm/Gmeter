@@ -187,7 +187,24 @@ func (c Comparison) WriteText(w io.Writer, nameA, nameB string) error {
 
 // likeForLike lists differences in how the runs were set up, and any warning a
 // run raised about its own generator.
+// SetupDifferences lists recorded workload differences that prevent a fair gate.
+// Generator warnings and diagnostic notes are handled separately.
+func (c Comparison) SetupDifferences() []string { return setupDifferences(c.a, c.b) }
+
 func likeForLike(a, b Summary) []string {
+	notes := setupDifferences(a, b)
+	for _, r := range []struct {
+		name string
+		s    Summary
+	}{{"A", a}, {"B", b}} {
+		if len(r.s.Warnings) > 0 {
+			notes = append(notes, fmt.Sprintf("%s reported %d warning(s) about the generator (see its summary): its latencies may be inflated", r.name, len(r.s.Warnings)))
+		}
+	}
+	return notes
+}
+
+func setupDifferences(a, b Summary) []string {
 	var notes []string
 	differs := func(what string, x, y any) {
 		notes = append(notes, fmt.Sprintf("%s differs (A: %v, B: %v): this is not a like-for-like comparison", what, x, y))
@@ -197,6 +214,17 @@ func likeForLike(a, b Summary) []string {
 	}
 	if a.Run.Method != b.Run.Method {
 		differs("method", a.Run.Method, b.Run.Method)
+	}
+	if a.Run.TimeoutSeconds != b.Run.TimeoutSeconds {
+		differs("timeout", a.Run.TimeoutSeconds, b.Run.TimeoutSeconds)
+	}
+	if a.Run.Streaming != b.Run.Streaming || a.Run.StreamSend != b.Run.StreamSend || a.Run.StreamRecv != b.Run.StreamRecv {
+		differs("stream workload", fmt.Sprintf("%s/%d/%d", a.Run.Streaming, a.Run.StreamSend, a.Run.StreamRecv), fmt.Sprintf("%s/%d/%d", b.Run.Streaming, b.Run.StreamSend, b.Run.StreamRecv))
+	}
+	if (a.Journey == nil) != (b.Journey == nil) {
+		differs("journey workload", a.Journey != nil, b.Journey != nil)
+	} else if a.Journey != nil && (a.Journey.Name != b.Journey.Name || a.Journey.Steps != b.Journey.Steps) {
+		differs("journey", fmt.Sprintf("%s/%d steps", a.Journey.Name, a.Journey.Steps), fmt.Sprintf("%s/%d steps", b.Journey.Name, b.Journey.Steps))
 	}
 	rateOrDuration := false // whether the notes below already say the load differs
 	if a.TargetRPS != b.TargetRPS {
@@ -232,14 +260,6 @@ func likeForLike(a, b Summary) []string {
 	}
 	if a.Run.SpinSeconds != b.Run.SpinSeconds {
 		differs("pacing spin", spinText(a.Run.SpinSeconds), spinText(b.Run.SpinSeconds))
-	}
-	for _, r := range []struct {
-		name string
-		s    Summary
-	}{{"A", a}, {"B", b}} {
-		if len(r.s.Warnings) > 0 {
-			notes = append(notes, fmt.Sprintf("%s reported %d warning(s) about the generator (see its summary): its latencies may be inflated", r.name, len(r.s.Warnings)))
-		}
 	}
 	return notes
 }

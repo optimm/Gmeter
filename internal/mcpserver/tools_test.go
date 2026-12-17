@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -99,14 +100,63 @@ func TestCheckSLOPassesAServerThatMeetsTheTarget(t *testing.T) {
 	cs := connect(t, Options{})
 
 	var got SLOResult
-	if e := call(t, cs, "check_slo", map[string]any{"url": url, "rate": 40, "duration": "1s", "slo": "p99=1s"}, &got); e != "" {
+	if e := call(t, cs, "check_slo", map[string]any{"url": url, "rate": 40, "duration": "1s", "slo": "p50=1s"}, &got); e != "" {
 		t.Fatal(e)
 	}
 	if got.Run.GeneratorLimited {
 		t.Skip("the generator could not keep time")
 	}
-	if !got.Pass || len(got.Reasons) != 0 || got.Run.RunID == "" {
+	if got.Outcome != "met" || !got.Pass || len(got.Reasons) != 0 || got.Run.RunID == "" {
 		t.Errorf("got %+v, want a pass with no reasons and the run it was judged on", got)
+	}
+	e := got.Evidence
+	if e.Unit != "requests" || e.LatencyUnit != "request" || e.Quantile != 0.5 ||
+		e.ObservedMs == nil || *e.ObservedMs != got.Run.Corrected.P50Ms ||
+		e.TargetRate != 40 || e.StartedRate != 40 || e.StartedInStage != 40 || e.Planned != 40 ||
+		e.WindowSeconds != 1 || e.LatencySamples != 40 || !strings.Contains(got.Summary, "corrected p50") {
+		t.Errorf("got %+v, want p50 and full delivery over the planned window", got)
+	}
+}
+
+func TestCheckSLOUnderDeliveredLoadIsInconclusive(t *testing.T) {
+	url := target(t, slow(125*time.Millisecond))
+	cs := connect(t, Options{})
+
+	var got SLOResult
+	args := map[string]any{"url": url, "rate": 12, "duration": "1s", "workers": 1, "slo": "p99=2s"}
+	if e := call(t, cs, "check_slo", args, &got); e != "" {
+		t.Fatal(e)
+	}
+	if got.Pass || got.Outcome != "inconclusive" || got.Evidence.Planned != 12 ||
+		got.Evidence.StartedInStage >= got.Evidence.Planned || got.Run.Dropped != 0 ||
+		!strings.Contains(strings.Join(got.Reasons, " "), "within their stages") {
+		t.Fatalf("got %+v, want completed drain with too few starts in the load window", got)
+	}
+}
+
+func TestCheckSLOInconclusiveEvidence(t *testing.T) {
+	ms := 1.0
+	for _, tc := range []struct {
+		name     string
+		run      LoadTestResult
+		evidence SLOEvidence
+		reason   string
+	}{
+		{"generator limited", LoadTestResult{GeneratorLimited: true, GeneratorReason: "timer lag"},
+			SLOEvidence{Planned: 10, StartedInStage: 10, LatencySamples: 10, ObservedMs: &ms}, "timer lag"},
+		{"dropped", LoadTestResult{Dropped: 2},
+			SLOEvidence{Unit: "requests", Planned: 10, StartedInStage: 8, LatencySamples: 8, ObservedMs: &ms}, "never dispatched"},
+		{"no samples", LoadTestResult{},
+			SLOEvidence{Planned: 10, StartedInStage: 10}, "no corrected latency samples"},
+		{"no arrivals", LoadTestResult{}, SLOEvidence{}, "no arrivals"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := judgeSLO("p99=1s", tc.run, tc.evidence, nil)
+			if err != nil || got.Pass || got.Outcome != "inconclusive" ||
+				!strings.Contains(strings.Join(got.Reasons, " "), tc.reason) {
+				t.Fatalf("got %+v, err %v, want inconclusive with %q", got, err, tc.reason)
+			}
+		})
 	}
 }
 
@@ -118,7 +168,10 @@ func TestCheckSLOSaysWhyATargetWasMissed(t *testing.T) {
 	if e := call(t, cs, "check_slo", map[string]any{"url": url, "rate": 20, "duration": "1s", "slo": "p99=5ms"}, &got); e != "" {
 		t.Fatal(e)
 	}
-	if got.Pass || len(got.Reasons) == 0 || !strings.Contains(strings.Join(got.Reasons, " "), "p99") {
+	if got.Run.GeneratorLimited {
+		t.Skip("the generator could not keep time")
+	}
+	if got.Outcome != "missed" || got.Pass || len(got.Reasons) == 0 || !strings.Contains(strings.Join(got.Reasons, " "), "p99") {
 		t.Errorf("got %+v, want a miss that names the p99", got)
 	}
 }
@@ -152,13 +205,23 @@ func TestCheckSLOAllowsTheErrorsItWasGiven(t *testing.T) {
 }
 
 func TestCompareRunsFlagsARegressionBetweenTwoRuns(t *testing.T) {
-	fast := target(t, func(w http.ResponseWriter, r *http.Request) {})
-	slower := target(t, slow(25*time.Millisecond))
+	var slowed atomic.Bool
+	url := target(t, func(w http.ResponseWriter, r *http.Request) {
+		if slowed.Load() {
+			time.Sleep(25 * time.Millisecond)
+		}
+	})
 	cs := connect(t, Options{})
 
 	var a, b LoadTestResult
-	call(t, cs, "load_test", map[string]any{"url": fast, "rate": 20, "duration": "1s"}, &a)
-	call(t, cs, "load_test", map[string]any{"url": slower, "rate": 20, "duration": "1s"}, &b)
+	args := map[string]any{"url": url, "rate": 20, "duration": "1s", "workers": 2}
+	if e := call(t, cs, "load_test", args, &a); e != "" {
+		t.Fatal(e)
+	}
+	slowed.Store(true)
+	if e := call(t, cs, "load_test", args, &b); e != "" {
+		t.Fatal(e)
+	}
 	if a.GeneratorLimited || b.GeneratorLimited {
 		t.Skip("the generator could not keep time")
 	}
@@ -167,16 +230,24 @@ func TestCompareRunsFlagsARegressionBetweenTwoRuns(t *testing.T) {
 	if e := call(t, cs, "compare_runs", map[string]any{"baseline": a.RunID, "candidate": b.RunID}, &got); e != "" {
 		t.Fatal(e)
 	}
-	if !got.Regressed || got.P99ChangePct == nil || *got.P99ChangePct <= 20 || len(got.Latency) == 0 {
+	if got.Outcome != "regressed" || got.Pass || !got.Regressed || got.P99ChangePct == nil || *got.P99ChangePct <= 20 || len(got.Latency) == 0 {
 		t.Errorf("got %+v, want a regression of more than 20%% with the latency rows", got)
 	}
 	if !strings.Contains(got.Summary, "p99") {
 		t.Errorf("summary %q should give the p99 change", got.Summary)
 	}
+	var explanation ExplainResult
+	if e := call(t, cs, "explain_run", map[string]any{"baseline": a.RunID, "run_id": b.RunID}, &explanation); e != "" {
+		t.Fatal(e)
+	}
+	if explanation.Diagnosis != "regression" || explanation.Comparison == nil ||
+		explanation.Comparison.Outcome != got.Outcome || explanation.Evidence == nil || explanation.Evidence.TimerSamples == 0 {
+		t.Errorf("explanation = %+v, want the same regression and recorded timer evidence", explanation)
+	}
 
 	var same Comparison
 	call(t, cs, "compare_runs", map[string]any{"baseline": a.RunID, "candidate": a.RunID}, &same)
-	if same.Regressed {
+	if same.Outcome != "passed" || !same.Pass || same.Regressed {
 		t.Errorf("a run compared with itself regressed: %+v", same)
 	}
 }

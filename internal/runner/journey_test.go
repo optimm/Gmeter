@@ -121,6 +121,9 @@ func TestJourneyCheckFailureAborts(t *testing.T) {
 	if res.Journey.Failures["check"] == 0 {
 		t.Errorf("no check failures counted: %v", res.Journey.Failures)
 	}
+	if res.Journey.SessionsFailed != res.Journey.SessionsAborted {
+		t.Errorf("failed sessions %d, aborted sessions %d", res.Journey.SessionsFailed, res.Journey.SessionsAborted)
+	}
 	if got := journeyLabelsOf(t, res, "one").BadStatus; got == 0 {
 		t.Error("the bad-status step has no bad statuses")
 	}
@@ -155,6 +158,9 @@ func TestJourneyContinueOnCheckFailure(t *testing.T) {
 	if res.Journey.SessionsCompleted == 0 {
 		t.Error("no sessions completed with continue-on-failure")
 	}
+	if res.Journey.SessionsFailed == 0 || res.Journey.SessionsFailed > res.Journey.SessionsStarted {
+		t.Errorf("failed sessions %d of %d, want each failed session counted once", res.Journey.SessionsFailed, res.Journey.SessionsStarted)
+	}
 }
 
 func TestJourneyExtractionFailureAborts(t *testing.T) {
@@ -163,7 +169,7 @@ func TestJourneyExtractionFailureAborts(t *testing.T) {
 
 	jn := &Journey{Name: "j", Steps: []JourneyStep{
 		{Label: "a",
-			Render: func(map[string]any) (string, string, http.Header, []byte, error) { return "GET", "/a", nil, nil, nil },
+			Render:  func(map[string]any) (string, string, http.Header, []byte, error) { return "GET", "/a", nil, nil, nil },
 			Extract: func(map[string]any, http.Header, []byte) error { return errors.New("no value") }},
 	}}
 	res, err := Run(context.Background(), Config{URL: srv.URL, Journey: jn, Rate: 5, Duration: 100 * time.Millisecond, Workers: 2})
@@ -181,7 +187,9 @@ func TestJourneyRenderFailureAborts(t *testing.T) {
 
 	jn := &Journey{Name: "j", Steps: []JourneyStep{
 		{Label: "a",
-			Render: func(map[string]any) (string, string, http.Header, []byte, error) { return "", "", nil, nil, errors.New("cannot render") }},
+			Render: func(map[string]any) (string, string, http.Header, []byte, error) {
+				return "", "", nil, nil, errors.New("cannot render")
+			}},
 	}}
 	res, err := Run(context.Background(), Config{URL: srv.URL, Journey: jn, Rate: 5, Duration: 100 * time.Millisecond, Workers: 2})
 	if err != nil {
@@ -223,7 +231,10 @@ func TestJourneyThinkMakesStepOnTime(t *testing.T) {
 func TestJourneyLatencyCountsServerTime(t *testing.T) {
 	var delay atomic.Int64
 	delay.Store(int64(30 * time.Millisecond))
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { time.Sleep(time.Duration(delay.Load())); w.WriteHeader(200) }))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(time.Duration(delay.Load()))
+		w.WriteHeader(200)
+	}))
 	defer srv.Close()
 
 	jn := &Journey{Name: "j", Steps: []JourneyStep{
@@ -258,7 +269,9 @@ func TestJourneyRenderedAbsoluteURLIsRenderFailure(t *testing.T) {
 
 	jn := &Journey{Name: "j", Steps: []JourneyStep{
 		{Label: "first",
-			Render: func(map[string]any) (string, string, http.Header, []byte, error) { return "GET", "/first", nil, nil, nil },
+			Render: func(map[string]any) (string, string, http.Header, []byte, error) {
+				return "GET", "/first", nil, nil, nil
+			},
 			Extract: func(vars map[string]any, _ http.Header, body []byte) error {
 				vars["next"] = string(body)
 				return nil

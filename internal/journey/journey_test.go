@@ -221,6 +221,30 @@ steps:
 	}
 }
 
+func TestJourneyContentDigestTracksLoadedRowsAndScenario(t *testing.T) {
+	dir := t.TempDir()
+	scenario := "name: j\nfeeds:\n  people:\n    file: people.csv\nsteps:\n  - name: a\n    path: /{{feeds.people.id}}\n"
+	digest := func(source, csv string) [32]byte {
+		t.Helper()
+		path := writeScenario(t, dir, source, map[string]string{"people.csv": csv})
+		compiled, err := Compile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return compiled.ContentDigest
+	}
+	baseline := digest(scenario, "id\n1\n")
+	if baseline == ([32]byte{}) || baseline != digest(scenario, "id\n1\n") {
+		t.Fatal("the same scenario and feed must produce the same nonempty digest")
+	}
+	if baseline == digest(scenario, "id\n2\n") {
+		t.Fatal("changing the CSV rows did not change the digest")
+	}
+	if baseline == digest(strings.Replace(scenario, "/{{", "/people/{{", 1), "id\n1\n") {
+		t.Fatal("changing the step path did not change the digest")
+	}
+}
+
 func TestJourneyEndToEnd(t *testing.T) {
 	var hits []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

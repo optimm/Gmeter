@@ -57,6 +57,7 @@ func Merge(results ...*Result) (*Result, error) {
 	for _, r := range results {
 		m.Elapsed = max(m.Elapsed, r.Elapsed)
 		m.Workers += r.Workers
+		m.StartedInStage += r.StartedInStage
 		m.Scheduled += r.Scheduled
 		m.Dropped += r.Dropped
 		m.Late += r.Late
@@ -117,6 +118,7 @@ func mergeJourneys(results []*Result) *JourneyResult {
 		m.SessionsStarted += j.SessionsStarted
 		m.SessionsCompleted += j.SessionsCompleted
 		m.SessionsAborted += j.SessionsAborted
+		m.SessionsFailed += j.SessionsFailed
 		for k, n := range j.Failures {
 			if m.Failures == nil {
 				m.Failures = map[string]uint64{}

@@ -130,6 +130,7 @@ func NewSummary(o Outcome, info RunInfo, slo SLO, interrupted bool) Summary {
 			s.Journey.SessionsStarted += ob.Journey.SessionsStarted
 			s.Journey.SessionsCompleted += ob.Journey.SessionsCompleted
 			s.Journey.SessionsAborted += ob.Journey.SessionsAborted
+			s.Journey.SessionsFailed += ob.Journey.SessionsFailed
 			for k, n := range ob.Journey.Failures {
 				if s.Journey.Failures == nil {
 					s.Journey.Failures = map[string]uint64{}

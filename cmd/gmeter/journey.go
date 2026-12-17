@@ -117,6 +117,7 @@ func runJourney(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			SessionsStarted:   res.Scheduled,
 			SessionsCompleted: res.Journey.SessionsCompleted,
 			SessionsAborted:   res.Journey.SessionsAborted,
+			SessionsFailed:    res.Journey.SessionsFailed,
 			Failures:          res.Journey.Failures,
 		},
 	}

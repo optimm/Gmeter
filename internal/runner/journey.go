@@ -29,11 +29,14 @@ import (
 type Journey struct {
 	Name  string
 	Steps []JourneyStep
+	// ContentDigest identifies the loaded scenario and feed content. It is
+	// only used as input to the agent's keyed workload fingerprint.
+	ContentDigest [32]byte
 }
 
 // JourneyStep is one step of a journey session.
 type JourneyStep struct {
-	Label string // the step's name; its tally is Result.Labels by this name
+	Label  string // the step's name; its tally is Result.Labels by this name
 	Method string // the step's HTTP method, as the runner sends it
 	Think  time.Duration
 
@@ -67,6 +70,7 @@ type JourneyResult struct {
 	SessionsStarted   uint64
 	SessionsCompleted uint64
 	SessionsAborted   uint64
+	SessionsFailed    uint64
 
 	// Failures counts the journey-specific failures by kind: "render",
 	// "check" and "extraction". Transport failures are in Result.Errors, as
@@ -84,6 +88,7 @@ type journeyStats struct {
 	mu        sync.Mutex
 	completed uint64
 	aborted   uint64
+	failed    uint64
 	failures  map[string]uint64
 	durations *hist.Histogram
 }
@@ -101,6 +106,12 @@ func (s *journeyStats) complete() {
 func (s *journeyStats) abort() {
 	s.mu.Lock()
 	s.aborted++
+	s.mu.Unlock()
+}
+
+func (s *journeyStats) failSession() {
+	s.mu.Lock()
+	s.failed++
 	s.mu.Unlock()
 }
 
@@ -124,6 +135,7 @@ func (s *journeyStats) result(jn *Journey, started uint64) *JourneyResult {
 		SessionsStarted:   started,
 		SessionsCompleted: s.completed,
 		SessionsAborted:   s.aborted,
+		SessionsFailed:    s.failed,
 		Failures:          s.failures,
 		JourneyLatencies:  s.durations,
 	}
@@ -143,7 +155,11 @@ func (w *worker) journeyTally(name string) *partTally { return w.jt[name] }
 func (w *worker) doJourney(ctx context.Context, j job) {
 	jn := w.cfg.Journey
 	var lastFinished time.Time
+	var failed bool
 	defer func() {
+		if failed {
+			w.jstats.failSession()
+		}
 		if len(jn.Steps) > 0 && !lastFinished.IsZero() {
 			w.jstats.duration(lastFinished.Sub(j.at))
 		}
@@ -161,6 +177,7 @@ func (w *worker) doJourney(ctx context.Context, j job) {
 		}
 		method, target, header, body, err := st.Render(vars)
 		if err != nil {
+			failed = true
 			w.journeyFail(j, st.Label) // the step failed to render; the session aborts
 			w.jstats.fail("render")
 			w.jstats.abort()
@@ -171,6 +188,7 @@ func (w *worker) doJourney(ctx context.Context, j job) {
 		finished = fin
 		lastFinished = fin
 		if err != nil {
+			failed = true
 			kind := classify(err)
 			if ctx.Err() != nil {
 				kind = "canceled"
@@ -194,6 +212,7 @@ func (w *worker) doJourney(ctx context.Context, j job) {
 		w.t.protocols[proto]++
 		w.live.completed.Add(1)
 		if status < 200 || status >= 400 {
+			failed = true
 			w.stages[j.stage].bad()
 			w.journeyTally(st.Label).bad()
 		}
@@ -205,6 +224,7 @@ func (w *worker) doJourney(ctx context.Context, j job) {
 		checkFailed := false
 		if st.Check != nil {
 			if err := st.Check(vars, status, respHeader, respBody); err != nil {
+				failed = true
 				checkFailed = true
 				w.journeyTally(st.Label).fail()
 				w.stages[j.stage].fail()
@@ -217,6 +237,7 @@ func (w *worker) doJourney(ctx context.Context, j job) {
 		}
 		if st.Extract != nil && !checkFailed {
 			if err := st.Extract(vars, respHeader, respBody); err != nil {
+				failed = true
 				w.journeyTally(st.Label).fail()
 				w.stages[j.stage].fail()
 				w.jstats.fail("extraction")

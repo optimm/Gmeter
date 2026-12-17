@@ -142,6 +142,10 @@ type Config struct {
 	// request and shows up as latency.
 	OnRequest func(Sample)
 
+	// OnProgress receives live counters once per second while a test runs.
+	// As with OnRequest, the callback should return quickly.
+	OnProgress func(Progress)
+
 	// Journey, if set, makes the load a stateful journey instead of one
 	// request per scheduled job: Rate and Duration are the journey's session
 	// rate and test length, and every step is sent through the journey's
@@ -289,7 +293,21 @@ func (c Config) baseConfig(withLoad bool) (runner.Config, error) {
 			c.OnRequest(Sample{Seq: s.Seq, Label: s.Label, Due: s.Due, Sent: s.Sent, Finished: s.Finished, Status: s.Status, Code: s.Code, Failure: s.Failure})
 		}
 	}
+	if c.OnProgress != nil {
+		rc.Progress = func(s runner.Snapshot) {
+			c.OnProgress(Progress{Elapsed: s.Elapsed, Dispatched: s.Scheduled, Responses: s.Completed, Failed: s.Failed})
+		}
+	}
 	return rc, nil
+}
+
+// Progress is a snapshot of a test in progress. Dispatched counts requests
+// or journey sessions. Responses and Failed count individual requests.
+type Progress struct {
+	Elapsed    time.Duration
+	Dispatched uint64
+	Responses  uint64
+	Failed     uint64
 }
 
 // checkGRPC refuses what a gRPC call would ignore.
@@ -349,6 +367,22 @@ func explain(err error) error {
 	return err
 }
 
+// Validate checks the workload without connecting to the target. A gRPC
+// method's existence, schema, and stream type are checked when Run connects.
+func (c Config) Validate() error {
+	rc, err := c.baseConfig(true)
+	if err != nil {
+		return err
+	}
+	if c.GRPC != nil {
+		if err := c.GRPC.options(c.URL, c.TLS).Validate(); err != nil {
+			return explain(err)
+		}
+		rc.Call = func(context.Context) (string, error) { return "", nil }
+	}
+	return explain(rc.Validate())
+}
+
 // Run sends the load Config describes and returns what happened. If ctx is
 // cancelled the run stops early and the result covers what ran, with a nil error.
 // An error means the Config could not run at all.
@@ -382,6 +416,18 @@ type Result struct {
 
 // Scheduled is how many requests the run sent.
 func (r *Result) Scheduled() uint64 { return r.raw.Scheduled }
+
+// LoadWindow returns the total planned duration and the number of requests (or
+// journey sessions) workers started before the end of their respective stages.
+func (r *Result) LoadWindow() (duration time.Duration, started uint64) {
+	for _, stage := range r.raw.Stages {
+		duration += stage.Stage.Duration
+	}
+	return duration, r.raw.StartedInStage
+}
+
+// LatencySamples counts measurements in the corrected latency distribution.
+func (r *Result) LatencySamples() uint64 { return r.raw.Corrected.Count() }
 
 // Dropped is how many the schedule owed but never sent: the run was cancelled, or
 // the server hung so long the backlog was abandoned.
@@ -467,8 +513,15 @@ func (r *Result) Failed() uint64 {
 	return n
 }
 
-// ErrorRate is the fraction of the requests sent that failed or got a bad status.
+// ErrorRate is the fraction of requests that failed or got a bad status. For a
+// journey, it is the fraction of scheduled sessions with a failed step or bad status.
 func (r *Result) ErrorRate() float64 {
+	if r.raw.Journey != nil {
+		if r.raw.Journey.SessionsStarted == 0 {
+			return 0
+		}
+		return float64(r.raw.Journey.SessionsFailed) / float64(r.raw.Journey.SessionsStarted)
+	}
 	if r.raw.Scheduled == 0 {
 		return 0
 	}

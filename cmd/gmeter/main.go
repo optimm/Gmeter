@@ -40,6 +40,7 @@ func main() {
 
 // run is main without the process-global parts. It returns the exit code:
 // 0 success, 2 bad usage or configuration, 1 failure while running.
+// The regression command also returns 3 for an inconclusive check.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && (args[0] == "-version" || args[0] == "--version" || args[0] == "version") {
 		return printVersion(stdout)
@@ -67,6 +68,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) > 0 && args[0] == "mcp" {
 		return runMCP(ctx, args[1:], mcpInput, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "regression" {
+		return runRegression(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "discover-openapi" {
+		return runDiscoverOpenAPI(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "draft-suite" {
+		return runDraftSuite(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "baseline" {
+		return runBaseline(ctx, args[1:], stdout, stderr)
 	}
 
 	fs := flag.NewFlagSet("gmeter", flag.ContinueOnError)

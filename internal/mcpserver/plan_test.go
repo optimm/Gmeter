@@ -65,15 +65,41 @@ func TestCapacityBudgetIncludesWarmupAndStopsBeforeNextTrial(t *testing.T) {
 	if err := call(t, cs, "find_capacity", args, &result); err != "" {
 		t.Fatal(err)
 	}
-	if !result.Incomplete || !strings.Contains(result.StopReason, "-max-total-requests") ||
-		len(result.Trials) != 1 || hits.Load() != 2 {
+	if !result.Incomplete || len(result.Trials) != 1 || hits.Load() != 2 {
 		t.Fatalf("result = %+v, target hits = %d", result, hits.Load())
+	}
+	trial := result.Trials[0]
+	if trial.RPS != 10 {
+		t.Fatalf("first trial = %+v, want 10 requests/s", trial)
+	}
+	var wantLimit string
+	switch trial.Verdict {
+	case "pass":
+		// The next trial at 20 requests/s needs four request units.
+		wantLimit = "-max-total-requests"
+	case "limited":
+		// The next trial at 5 requests/s needs one request unit and 200ms.
+		wantLimit = "-max-total-duration"
+	default:
+		t.Fatalf("first trial = %+v, want pass or limited", trial)
+	}
+	if !strings.Contains(result.StopReason, wantLimit) {
+		t.Fatalf("stop reason after a %s trial = %q, want %s", trial.Verdict, result.StopReason, wantLimit)
+	}
+
+	followup := map[string]any{
+		"url": url, "rate": 1, "duration": "200ms", "workers": 1,
+	}
+	var after PlanResult
+	if err := call(t, cs, "plan_test", followup, &after); err != "" {
+		t.Fatal(err)
+	}
+	if after.Budget.RemainingRequestUnits != 1 || after.Budget.RemainingLoadSeconds != 0.1 || hits.Load() != 2 {
+		t.Fatalf("remaining budget = %+v, target hits = %d, want one request unit, 0.1s, and two hits", after.Budget, hits.Load())
 	}
 
 	var run LoadTestResult
-	if err := call(t, cs, "load_test", map[string]any{
-		"url": url, "rate": 1, "duration": "200ms", "workers": 1,
-	}, &run); !strings.Contains(err, "-max-total-duration") || hits.Load() != 2 {
+	if err := call(t, cs, "load_test", followup, &run); !strings.Contains(err, "-max-total-duration") || hits.Load() != 2 {
 		t.Fatalf("run after spending time budget: %q, target hits = %d", err, hits.Load())
 	}
 }

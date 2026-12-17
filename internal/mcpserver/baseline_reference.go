@@ -69,7 +69,7 @@ func PromoteBaseline(ctx context.Context, dir string, in BaselinePromotionInput)
 	if err := os.MkdirAll(parent, 0700); err != nil {
 		return BaselineReference{}, fmt.Errorf("create baseline references directory: %w", err)
 	}
-	if err := writePrivateFile(parent, path, raw, os.Rename); err != nil {
+	if err := writePrivateFile(parent, path, raw, renameReferenceFile); err != nil {
 		return BaselineReference{}, fmt.Errorf("promote baseline for %q: %w", in.Environment, err)
 	}
 	return ref, nil
@@ -131,7 +131,7 @@ func (s *baselineStore) readReference(environment string) (BaselineReference, er
 	if err != nil {
 		return BaselineReference{}, err
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readReferenceFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return BaselineReference{}, fmt.Errorf("no baseline promoted for environment %q", environment)
 	}

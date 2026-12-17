@@ -20,7 +20,10 @@ func TestMCPSuiteBaselineCaptureDoesNotPublishAfterUnusableWorkload(t *testing.T
 		mu.Unlock()
 		if req.URL.Path == "/checkout" {
 			w.WriteHeader(http.StatusServiceUnavailable)
+			return
 		}
+		// Give the successful workload a measurable corrected p99 on coarse clocks.
+		time.Sleep(10 * time.Millisecond)
 	})
 	readRequests := func() []string {
 		mu.Lock()

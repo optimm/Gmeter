@@ -87,7 +87,7 @@ func (s *service) promoteSuiteBaseline(ctx context.Context, environment, commit 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return os.Rename(temp, path)
+		return renameReferenceFile(temp, path)
 	}); err != nil {
 		return SuiteReference{}, fmt.Errorf("promote suite baseline for %q: %w", environment, err)
 	}
@@ -114,7 +114,7 @@ func (s *baselineStore) getSuiteReference(environment string) (SuiteReference, e
 	if err != nil {
 		return SuiteReference{}, err
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readReferenceFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return SuiteReference{}, fmt.Errorf("no suite baseline promoted for environment %q", environment)
 	}

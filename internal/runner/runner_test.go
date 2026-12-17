@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/optimm/Gmeter/internal/pacer"
@@ -395,44 +396,51 @@ func TestProgressCarriesPerWindowLatencyStats(t *testing.T) {
 
 // A run-wide p99 cannot say *when* a stall happened. The windows must.
 func TestWindowsPinpointWhenAStallHappened(t *testing.T) {
-	begin := time.Now()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if el := time.Since(begin); el >= 200*time.Millisecond && el < 400*time.Millisecond {
-			time.Sleep(400*time.Millisecond - el) // freeze until t=400ms
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 100 * time.Millisecond
+		phases := []struct {
+			name           string
+			scheduled      uint64
+			latencies      []time.Duration
+			minP99, maxP99 time.Duration
+		}{
+			{"healthy", 2, []time.Duration{4 * time.Millisecond, 6 * time.Millisecond}, 6 * time.Millisecond, 7 * time.Millisecond},
+			{"stall", 3, nil, 0, 0},
+			{"slow completions", 0, []time.Duration{130 * time.Millisecond, 140 * time.Millisecond, 150 * time.Millisecond}, 150 * time.Millisecond, 151 * time.Millisecond},
+			{"recovery", 1, []time.Duration{5 * time.Millisecond}, 5 * time.Millisecond, 6 * time.Millisecond},
 		}
-	}))
-	t.Cleanup(srv.Close)
 
-	cfg := baseConfig(srv.URL)
-	cfg.Rate, cfg.Duration, cfg.Workers = 200, 800*time.Millisecond, 100
-	cfg.SampleEvery = 100 * time.Millisecond
-	var mu sync.Mutex
-	var windows []Window
-	cfg.Progress = func(s Snapshot) {
-		mu.Lock()
-		windows = append(windows, s.Window)
-		mu.Unlock()
-	}
+		live := &counters{}
+		workerTally := newTally()
+		stop := startSampler(Config{SampleEvery: interval}, live, time.Now(), []*tally{workerTally})
+		synctest.Wait() // Let the sampler start its ticker.
+		for _, phase := range phases {
+			live.scheduled.Add(phase.scheduled)
+			time.Sleep(interval / 2)
+			for _, latency := range phase.latencies {
+				workerTally.corrected.Record(latency)
+			}
+			time.Sleep(interval / 2)
+			synctest.Wait() // Finish sampling this window before recording the next one.
+		}
 
-	if _, err := Run(context.Background(), cfg); err != nil {
-		t.Fatal(err)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if len(windows) < 5 {
-		t.Fatalf("got %d windows, want at least 5", len(windows))
-	}
-	if first := windows[0].P99; first >= 80*time.Millisecond {
-		t.Errorf("first window (before the freeze) P99 = %v, want small", first)
-	}
-	var worst time.Duration
-	for _, w := range windows {
-		worst = max(worst, w.P99)
-	}
-	if worst < 100*time.Millisecond {
-		t.Errorf("worst window P99 = %v; the freeze must show up in some window", worst)
-	}
+		windows := stop()
+		if len(windows) != len(phases) {
+			t.Fatalf("got %d windows, want %d", len(windows), len(phases))
+		}
+		for i, phase := range phases {
+			w := windows[i]
+			if end := time.Duration(i+1) * interval; w.End != end || w.Interval != interval || w.Partial {
+				t.Errorf("%s window timing: got end=%v interval=%v partial=%v, want end=%v interval=%v full window", phase.name, w.End, w.Interval, w.Partial, end, interval)
+			}
+			if responses := uint64(len(phase.latencies)); w.Scheduled != phase.scheduled || w.Responses != responses {
+				t.Errorf("%s window: got %d scheduled and %d responses, want %d scheduled and %d responses", phase.name, w.Scheduled, w.Responses, phase.scheduled, responses)
+			}
+			if w.P99 < phase.minP99 || w.P99 > phase.maxP99 {
+				t.Errorf("%s window p99 = %v, want %v..%v", phase.name, w.P99, phase.minP99, phase.maxP99)
+			}
+		}
+	})
 }
 
 func TestRecordsTimerLagForRequestsItHadToWaitFor(t *testing.T) {
